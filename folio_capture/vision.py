@@ -10,6 +10,9 @@ import cv2
 import numpy as np
 
 
+RENDER_DPI = 200
+
+
 def rectangle(box):
     if len(box) != 4 or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in box):
         raise ValueError("Region needs four finite coordinates")
@@ -30,7 +33,7 @@ def inside(word_box, region):
 def render_page(pdf, destination):
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["pdftoppm", "-singlefile", "-r", "200", "-png", str(pdf),
+    subprocess.run(["pdftoppm", "-singlefile", "-r", str(RENDER_DPI), "-png", str(pdf),
                     str(destination.with_suffix(""))], check=True, capture_output=True, timeout=120)
 
 

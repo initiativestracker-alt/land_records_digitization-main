@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .export import batch_zip, csv_bytes
+from .export import batch_zip, coordinates_csv_bytes, csv_bytes
 from .manual import manual_xlsx_bytes
 from .schema import capture_schema
 from .store import Conflict
@@ -220,6 +220,17 @@ def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, re
         stem = Path(source_filename).stem or source_id
         return Response(content, media_type="text/csv; charset=utf-8",
                         headers={"Content-Disposition": f'attachment; filename="{stem}.csv"'})
+
+    @app.get("/api/batches/{batch_id}/folios/{source_id}/coordinates")
+    async def download_coordinates(batch_id: str, source_id: str, version: str = "current"):
+        await downloadable(batch_id, version)
+        value = await call("folio", batch_id=batch_id, source_id=source_id, version=version)
+        batch = await call("batch", id=batch_id)
+        source_filename = batch.get("sources", {}).get(source_id, {}).get("filename", source_id)
+        stem = Path(source_filename).stem or source_id
+        content = await asyncio.to_thread(coordinates_csv_bytes, [value])
+        return Response(content, media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="{stem}-coordinates.csv"'})
 
     @app.get("/api/batches/{batch_id}/download")
     async def download_batch(batch_id: str, version: str = "extracted", format: str = "csv"):

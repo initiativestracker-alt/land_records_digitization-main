@@ -3,11 +3,14 @@
 import csv
 import io
 import json
+from copy import deepcopy
 from pathlib import Path
 import zipfile
 
+from .manual import complete_capture
 from .schema import capture_schema
 from .sources import entry_page_numbers, entry_image_names
+from .vision import RENDER_DPI
 
 META_COLUMNS = ["source_id", "source_filename", "folio_name", "folio_number", "county", "register_type",
                 "first_registration_date", "edition", "opened_date", "prior_folio",
@@ -54,6 +57,60 @@ def csv_bytes(folio):
     return b"\xef\xbb\xbf" + stream.getvalue().encode("utf-8")
 
 
+COORDINATE_COLUMNS = ["source_filename", "folio_name", "source_page_number", "page", "entry_id",
+                      "entry_type", "entry_number", "table", "record_index", "field", "value",
+                      "basis", "quote", "x0_pt", "y0_pt", "x1_pt", "y1_pt"]
+
+
+def box_points(box, width_px, height_px):
+    """Convert a 0-1000 page box to PDF points using the rendered page's pixel size."""
+    scale_x = width_px * 72 / RENDER_DPI / 1000
+    scale_y = height_px * 72 / RENDER_DPI / 1000
+    return [round(box[0] * scale_x, 2), round(box[1] * scale_y, 2),
+            round(box[2] * scale_x, 2), round(box[3] * scale_y, 2)]
+
+
+def coordinates_csv_bytes(folios):
+    """Per-field source geometry in PDF points, matching the manual workbook values."""
+    stream = io.StringIO(newline="")
+    writer = csv.DictWriter(stream, fieldnames=COORDINATE_COLUMNS)
+    writer.writeheader()
+    for folio in sorted(folios, key=lambda f: f["source_id"]):
+        pages = folio["pages"]
+        for original in sorted(folio["entries"], key=lambda e: (
+                min((r["page"] for r in e["regions"]), default=0),
+                min((r["box"][1] for r in e["regions"]), default=0))):
+            entry = complete_capture(deepcopy(original), folio["source_id"], entry_image_names(folio, original))
+            attributes = entry.get("attributes", {}) if not entry.get("status") else {}
+            evidence = entry.get("field_evidence", {})
+            for table in sorted(attributes):
+                for index, record in enumerate(attributes[table]):
+                    for field in sorted(record):
+                        if field.startswith("_") or record[field] in (None, ""):
+                            continue
+                        found = evidence.get(f"{table}[{index}].{field}", {})
+                        for source in found.get("sources") or [None]:
+                            row = {"source_filename": folio["source_filename"],
+                                   "folio_name": folio.get("folio_name", ""), "page": "",
+                                   "source_page_number": "", "entry_id": entry["id"],
+                                   "entry_type": entry["entry_type"],
+                                   "entry_number": entry.get("page_entry_number", ""),
+                                   "table": table, "record_index": index, "field": field,
+                                   "value": record[field], "basis": found.get("basis", ""),
+                                   "quote": "", "x0_pt": "", "y0_pt": "", "x1_pt": "", "y1_pt": ""}
+                            if source:
+                                page = source["page"]
+                                tesseract = pages[page - 1].get("tesseract", {})
+                                width, height = tesseract.get("width"), tesseract.get("height")
+                                row.update({"quote": source.get("quote", ""), "page": page,
+                                            "source_page_number": pages[page - 1].get("source_page_number", page)})
+                                if width and height:
+                                    (row["x0_pt"], row["y0_pt"], row["x1_pt"], row["y1_pt"]
+                                     ) = box_points(source["box"], width, height)
+                            writer.writerow(row)
+    return b"\xef\xbb\xbf" + stream.getvalue().encode("utf-8")
+
+
 def atomic_write(path, content):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -67,5 +124,6 @@ def batch_zip(folios, manifest):
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
         for folio in folios:
             archive.writestr(f"{folio['source_id']}.csv", csv_bytes(folio))
+            archive.writestr(f"{folio['source_id']}-coordinates.csv", coordinates_csv_bytes([folio]))
         archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
     return out.getvalue()
