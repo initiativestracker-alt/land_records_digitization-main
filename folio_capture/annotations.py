@@ -10,30 +10,36 @@ def tokens(text):
 
 
 def locate(source, value, page):
-    """Prefer a unique literal OCR match inside the original evidence box."""
+    """Prefer a unique literal OCR match, even if the model box misses it."""
     box = rectangle(source["box"])
     candidates = [tokens(value), tokens(source.get("quote", ""))[:12]]
     for engine in ("tesseract", "paddle"):
-        words = [w for w in page.get(engine, {}).get("words", []) if inside(w["box"], box)]
-        sequence = [(token, index) for index, word in enumerate(words) for token in tokens(word["text"])]
-        text = [token for token, _ in sequence]
-        for target in candidates:
-            if not target:
-                continue
-            matches = [i for i in range(len(text)-len(target)+1) if text[i:i+len(target)] == target]
-            if len(matches) != 1:
-                continue
-            start = matches[0]
-            selected = [words[i]["box"] for i in dict.fromkeys(index for _, index in sequence[start:start+len(target)])]
-            lines = []
-            for word in selected:
-                if lines and abs((lines[-1][1]+lines[-1][3]-word[1]-word[3])/2) < max(2, (word[3]-word[1])*.65):
-                    prior = lines[-1]
-                    lines[-1] = [min(prior[0],word[0]), min(prior[1],word[1]), max(prior[2],word[2]), max(prior[3],word[3])]
-                else:
-                    lines.append(list(word))
-            return [{"box": [max(box[0],b[0]), max(box[1],b[1]), min(box[2],b[2]), min(box[3],b[3])],
-                     "locator": "ocr"} for b in lines]
+        page_words = page.get(engine, {}).get("words", [])
+        scoped_words = [w for w in page_words if inside(w["box"], box)]
+        # Prefer an in-box match; if the model box missed the text, accept only a
+        # unique match on the full page so repeated values are never guessed.
+        scopes = [scoped_words]
+        if len(scoped_words) != len(page_words):
+            scopes.append(page_words)
+        for words in scopes:
+            sequence = [(token, index) for index, word in enumerate(words) for token in tokens(word["text"])]
+            text = [token for token, _ in sequence]
+            for target in candidates:
+                if not target:
+                    continue
+                matches = [i for i in range(len(text)-len(target)+1) if text[i:i+len(target)] == target]
+                if len(matches) != 1:
+                    continue
+                start = matches[0]
+                selected = [words[i]["box"] for i in dict.fromkeys(index for _, index in sequence[start:start+len(target)])]
+                lines = []
+                for word in selected:
+                    if lines and abs((lines[-1][1]+lines[-1][3]-word[1]-word[3])/2) < max(2, (word[3]-word[1])*.65):
+                        prior = lines[-1]
+                        lines[-1] = [min(prior[0],word[0]), min(prior[1],word[1]), max(prior[2],word[2]), max(prior[3],word[3])]
+                    else:
+                        lines.append(list(word))
+                return [{"box": b, "locator": "ocr"} for b in lines]
     return [{"box": box, "locator": "model"}]
 
 

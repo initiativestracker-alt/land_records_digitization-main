@@ -8,6 +8,7 @@ from copy import deepcopy
 from pathlib import Path
 import zipfile
 
+from .annotations import locate
 from .manual import complete_capture
 from .schema import capture_schema
 from .sources import entry_page_numbers, entry_image_names
@@ -106,8 +107,16 @@ def coordinates_csv_bytes(folios):
                                 row.update({"quote": source.get("quote", ""), "page": page,
                                             "source_page_number": pages[page - 1].get("source_page_number", page)})
                                 if width and height:
+                                    coordinate_box = source["box"]
+                                    locations = locate(
+                                        source,
+                                        record[field] if found.get("basis") == "observed" else "",
+                                        pages[page - 1])
+                                    ocr_boxes = [item["box"] for item in locations if item["locator"] == "ocr"]
+                                    if len(ocr_boxes) == 1:
+                                        coordinate_box = ocr_boxes[0]
                                     (row["x0_pt"], row["y0_pt"], row["x1_pt"], row["y1_pt"]
-                                     ) = box_points(source["box"], width, height)
+                                     ) = box_points(coordinate_box, width, height)
                             writer.writerow(row)
     return b"\xef\xbb\xbf" + stream.getvalue().encode("utf-8")
 

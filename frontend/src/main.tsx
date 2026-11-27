@@ -4,7 +4,8 @@ import './style.css'
 import AnnotatedView, {type Annotation, type PageInfo} from './AnnotatedView'
 
 type Region = {page:number,box:number[]}
-type Entry = {id:string,parent_id?:string,entry_type:string,label?:string,status:string,regions:Region[],attributes:Record<string,Record<string,string>[]>,reasons:string[],review_status:string,signals?:{ocr_score_p10:number|null,ocr_agreement:number|null,ocr_word_count:number,paddle_word_count:number,deletion_strokes:unknown[]},field_evidence?:Record<string,{basis:string,sources?:{page:number,box:number[],quote:string}[],rule_source?:string}>,extraction_error?:string}
+type EvidenceSource = {page:number,box:number[],quote:string,locator?:'ocr'|'model'}
+type Entry = {id:string,parent_id?:string,entry_type:string,label?:string,status:string,regions:Region[],attributes:Record<string,Record<string,string>[]>,reasons:string[],review_status:string,signals?:{ocr_score_p10:number|null,ocr_agreement:number|null,ocr_word_count:number,paddle_word_count:number,deletion_strokes:unknown[]},field_evidence?:Record<string,{basis:string,sources?:EvidenceSource[],rule_source?:string}>,extraction_error?:string}
 type Folio = {source_id:string,source_filename:string,folio_name?:string,revision:number,metadata:Record<string,string>,metadata_reviewed:boolean,pages:PageInfo[],annotations?:Annotation[],entries:Entry[],issues:{code:string,message:string,page?:number,boxes?:number[][]}[],issues_acknowledged?:{note:string}}
 type Batch = {id:string,created:string,updated:string,status:string,source_ids:string[],sources?:Record<string,{filename:string}>,completed:string[],errors:Record<string,string>,progress:Record<string,string>,downloads_ready:boolean}
 type Source = {id:string,filename:string,folio_name?:string,kind?:string,page_count:number,uploaded_at?:string|null}
@@ -77,6 +78,11 @@ function App() {
   const rootDownload = batch ? `/api/batches/${batch.id}/download` : ''
   const currentFolioDownload = batch&&folio ? `/api/batches/${batch.id}/folios/${folio.source_id}/csv` : ''
   const currentFolioCoordinates = batch&&folio ? `/api/batches/${batch.id}/folios/${folio.source_id}/coordinates` : ''
+  const evidenceKey = selectedField ? `${selectedField.table}[${selectedField.index}].${selectedField.name}` : ''
+  const rawEvidenceSources = evidenceKey ? draft?.field_evidence?.[evidenceKey]?.sources||[] : []
+  const locatedAnnotation = draft&&evidenceKey ? folio?.annotations?.find(a=>a.id===`${draft.id}:${evidenceKey}`) : undefined
+  const locatedSources = locatedAnnotation?.sources.filter(s=>s.locator==='ocr')||[]
+  const fieldEvidenceSources = locatedSources.length ? locatedSources : rawEvidenceSources
 
   return <div className="app-shell">
     <aside className="sidebar"><a className="brand" href="/"><span className="brand-mark">f.</span><span>folio<span className="brand-caption">LAND RECORD CAPTURE</span></span></a>
@@ -141,7 +147,7 @@ function App() {
               {draft?.regions.filter(r=>r.page===page).map((r,n)=><rect key={`draft-${n}`} className="draft-region" x={r.box[0]} y={r.box[1]} width={r.box[2]-r.box[0]} height={r.box[3]-r.box[1]}/>)}
               {showGaps&&folio.issues.filter(i=>i.page===page).flatMap(i=>(i.boxes||[]).map((b,n)=><rect key={`${i.code}-${n}`} className="gap-region" x={b[0]} y={b[1]} width={b[2]-b[0]} height={b[3]-b[1]}/>))}
               {drawBox&&<rect className="draft-region" x={drawBox[0]} y={drawBox[1]} width={drawBox[2]-drawBox[0]} height={drawBox[3]-drawBox[1]}/>}
-              {selectedField&&draft?.field_evidence?.[`${selectedField.table}[${selectedField.index}].${selectedField.name}`]?.sources?.filter(s=>s.page===page).map((s,n)=><rect key={`field-evt-${n}`} className="field-evidence-region" x={s.box[0]} y={s.box[1]} width={s.box[2]-s.box[0]} height={s.box[3]-s.box[1]}/>)}
+              {selectedField&&fieldEvidenceSources.filter(s=>s.page===page).map((s,n)=><rect key={`field-evt-${n}`} className="field-evidence-region" x={s.box[0]} y={s.box[1]} width={s.box[2]-s.box[0]} height={s.box[3]-s.box[1]}/>)}
             </svg></div></div><div className="document-caption"><span className="legend-key"/>Selected entry · source remains unchanged</div>
           </section>
           {draft&&schema&&<section className="field-panel"><div className="section-heading"><div><div className="eyebrow">ENTRY {folio.entries.findIndex(e=>e.id===entryId)+1}</div><h2>{draft.entry_type}</h2></div><span className="status-pill">{draft.review_status==='reviewed'?'Reviewed':'Needs review'}</span></div>

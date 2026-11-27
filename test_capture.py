@@ -7,11 +7,21 @@ from folio_capture.api import create_app
 from folio_capture.store import Store
 from folio_capture.export import csv_bytes
 from folio_capture.checks import validate_entry
+from folio_capture.annotations import locate
 from test_pdf_to_folio import check
 
 
 def main():
     check()
+    wrong_box = {'box': [170, 475, 182, 520], 'quote': '1978'}
+    page_ocr = {'tesseract': {'words': [{'text': '1978', 'box': [280, 250, 330, 265]}]}}
+    assert locate(wrong_box, '1978', page_ocr) == [
+        {'box': [280, 250, 330, 265], 'locator': 'ocr'}]
+    duplicate_ocr = {'tesseract': {'words': [
+        {'text': '1978', 'box': [280, 250, 330, 265]},
+        {'text': '1978', 'box': [400, 750, 450, 765]}]}}
+    assert locate(wrong_box, '1978', duplicate_ocr) == [
+        {'box': [170.0, 475.0, 182.0, 520.0], 'locator': 'model'}]
     os.environ.update(APP_USERNAME='test', APP_PASSWORD='test-password-long-enough')
     with tempfile.TemporaryDirectory() as root:
         store=Store(Path(root)/'state.db')
