@@ -41,6 +41,7 @@ import shutil
 import subprocess
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 
 from dotenv import load_dotenv
 
@@ -69,13 +70,20 @@ def gpu_ocr(images):
     Returns full word, layout and table evidence identical to the Modal
     deployment, so this server produces the same high-quality extraction.
     If Modal is unreachable (no token, network failure, or the function is not
-    deployed), falls back to a Tesseract-only result and logs a warning — the pipeline
-    still completes but loses the independent OCR cross-check.
+    deployed), or the remote call does not return within MODAL_OCR_TIMEOUT
+    seconds, falls back to a Tesseract-only result and logs a warning — the
+    pipeline still completes but loses the independent OCR cross-check.
     """
+    timeout = int(os.getenv("MODAL_OCR_TIMEOUT", "120"))
     try:
         import modal
         ocr = modal.Cls.from_name("folio-digitization", "DocumentOCR")()
-        return ocr.run.remote(images)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(ocr.run.remote, images)
+            return future.result(timeout=timeout)
+    except FuturesTimeoutError:
+        print(f"WARNING: Modal DocumentOCR did not return within {timeout}s; "
+              f"falling back to Tesseract-only OCR. OCR cross-check unavailable.")
     except Exception as error:
         import traceback
         print(f"WARNING: Modal DocumentOCR unavailable "
@@ -83,8 +91,8 @@ def gpu_ocr(images):
               f"falling back to Tesseract-only OCR. "
               f"OCR cross-check will be unavailable.")
         traceback.print_exc()
-        return [{"words": [], "layout": [], "tables": [],
-                 "models": {"engine": "tesseract-only"}} for _ in images]
+    return [{"words": [], "layout": [], "tables": [],
+             "models": {"engine": "tesseract-only"}} for _ in images]
 
 
 def progress_reporter(batch_id, attempt, source_id):
@@ -137,11 +145,51 @@ def run_batch(batch_id, attempt, cancelled):
                                "errors": errors, "downloads_ready": True})
 
 
+def _heartbeat(batch_id, attempt, stop):
+    """Touch batch.updated every 30s so the UI knows the worker is still alive.
+
+    Long API calls (Gemini 240s, Modal OCR up to 30 min) leave batch.updated
+    stale, which makes the UI report "worker may have stopped" even though the
+    worker is healthy. The heartbeat keeps the timestamp fresh without recording
+    spurious history events.
+    """
+    while not stop.wait(30):
+        try:
+            store.call("update_batch", id=batch_id, attempt=attempt, changes={})
+        except Exception:
+            # Stale attempt or transient error — the worker itself will surface the real failure.
+            break
+
+
+def _run_batch_safe(batch_id, attempt, cancelled, stop_heartbeat):
+    """run_batch wrapper that always stops the heartbeat and records crashes."""
+    try:
+        run_batch(batch_id, attempt, cancelled)
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        try:
+            store.call("update_batch", id=batch_id, attempt=attempt,
+                       changes={"status": "interrupted",
+                                "errors": {s: "worker crashed; inspect the server log"
+                                           for s in store.call("batch", id=batch_id)["source_ids"]
+                                           if s not in store.call("batch", id=batch_id)["completed"]}})
+        except Exception:
+            pass
+    finally:
+        stop_heartbeat.set()
+
+
 def launch_batch(batch_id, attempt):
     worker_id = uuid.uuid4().hex
     cancelled = threading.Event()
     cancellations[worker_id] = cancelled
-    threading.Thread(target=run_batch, args=(batch_id, attempt, cancelled), daemon=True).start()
+    stop_heartbeat = threading.Event()
+    threading.Thread(target=_run_batch_safe,
+                     args=(batch_id, attempt, cancelled, stop_heartbeat), daemon=True).start()
+    threading.Thread(target=_heartbeat, args=(batch_id, attempt, stop_heartbeat), daemon=True).start()
+    # The heartbeat is owned by the worker_id; interrupt/cancel stops it.
+    cancellations[worker_id + "_heartbeat"] = stop_heartbeat
     return worker_id
 
 
