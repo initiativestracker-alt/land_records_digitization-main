@@ -153,10 +153,11 @@ def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, re
     @app.get("/api/batches/{batch_id}/folios")
     async def folios(batch_id: str):
         values = await call("folios", batch_id=batch_id)
-        return [{"source_id": f["source_id"], "source_filename": f["source_filename"], "folio_name": f.get("folio_name"), "metadata": f["metadata"],
-                 "revision": f["revision"], "entries": len(f["entries"]),
-                 "reviewed": sum(e["review_status"] == "reviewed" for e in f["entries"]),
-                 "issues": len(f["issues"]), "elapsed_seconds": f.get("elapsed_seconds")} for f in values]
+        return [{"source_id": f.get("source_id", ""), "source_filename": f.get("source_filename", ""),
+                 "folio_name": f.get("folio_name"), "metadata": f.get("metadata", {}),
+                 "revision": f.get("revision", 0), "entries": len(f.get("entries", [])),
+                 "reviewed": sum(e.get("review_status") == "reviewed" for e in f.get("entries", [])),
+                 "issues": len(f.get("issues", [])), "elapsed_seconds": f.get("elapsed_seconds")} for f in values]
 
     @app.get("/api/batches/{batch_id}/folios/{source_id}")
     async def folio(batch_id: str, source_id: str):

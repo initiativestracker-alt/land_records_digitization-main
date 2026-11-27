@@ -74,7 +74,7 @@ class Store:
             return source
         if operation == "batches":
             return sorted([json.loads(r[0]) for r in db.execute("SELECT payload FROM batches")],
-                          key=lambda b: b["created"], reverse=True)
+                          key=lambda b: b.get("created", ""), reverse=True)
         if operation == "create_batch":
             existing = [json.loads(r[0]) for r in db.execute("SELECT payload FROM batches")]
             if any(b["status"] in {"queued", "running"} for b in existing):

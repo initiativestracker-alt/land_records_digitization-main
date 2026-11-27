@@ -44,7 +44,7 @@ def locate(source, value, page):
 
 
 def annotated_attributes(folio):
-    pages = folio["pages"]
+    pages = folio.get("pages", [])
     result = []
 
     def add(key, name, value, evidence, entry=None):
@@ -66,11 +66,11 @@ def annotated_attributes(folio):
         result.append({"id": key, "name": name, "value": str(value),
                        "entry_id": entry.get("id") if entry else None,
                        "entry_type": entry.get("entry_type") if entry else "Folio metadata",
-                       "pages": sorted({r["page"] for r in entry["regions"]}) if entry else sorted({m["page"] for m in marks}),
+                       "pages": sorted({r["page"] for r in entry.get("regions", [])}) if entry else sorted({m["page"] for m in marks}),
                        "basis": evidence.get("basis", "unlocated"),
                        "rule": evidence.get("rule_source", evidence.get("rule", "")), "sources": marks})
 
-    add("input.folio_name", "Folio Name", folio.get("folio_name", folio["source_id"]), {"basis": "input"})
+    add("input.folio_name", "Folio Name", folio.get("folio_name", folio.get("source_id", "")), {"basis": "input"})
     for field, value in folio.get("metadata", {}).items():
         if value in (None, ""):
             continue
@@ -80,7 +80,7 @@ def annotated_attributes(folio):
             sources = [{**r, "quote": str(value)} for r in folio.get("metadata_sources", [])]
         basis = "human" if field in folio.get("metadata_corrections", {}) else "observed" if sources else "unlocated"
         add("metadata."+field, field, value, {"basis": basis, "sources": sources, "ocr_only": 'metadata_evidence' not in folio})
-    for entry in folio["entries"]:
+    for entry in folio.get("entries", []):
         if entry.get("status"):
             continue
         for table, records in entry.get("attributes", {}).items():
@@ -92,6 +92,6 @@ def annotated_attributes(folio):
                     evidence = entry.get("field_evidence", {}).get(key, {})
                     if field == "FOLIO_IMAGE_FILENAME":
                         evidence = {"basis": "input"}
-                    add(entry["id"]+":"+key, field, value, evidence, entry)
+                    add(entry.get("id", "")+":"+key, field, value, evidence, entry)
                     result[-1].update(table=table, record=index+1)
     return result
