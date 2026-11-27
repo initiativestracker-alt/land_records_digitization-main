@@ -17,6 +17,8 @@ Configuration (environment, or a .env file beside this script):
     FOLIO_HOST / FOLIO_PORT       optional, default 0.0.0.0:8080
     FOLIO_STATE                   SQLite path, default runtime/state/review.sqlite3
     FOLIO_ARTIFACTS               artifacts root, default runtime/artifacts
+    QA_DELIVERY_ROOT              QA pickup folder for "Push to QA"; default
+                                  ../lpsdemointelligentqa/sample_delivery
     SCHEMA_PATH                   optional; defaults to the single *.xlsx in this folder
 
 External programs that must be on PATH:
@@ -51,7 +53,7 @@ RESULTS = ARTIFACTS / "results"
 
 from folio_capture.api import create_app
 from folio_capture.engine import extract_entry, process_folio
-from folio_capture.export import atomic_write, batch_zip
+from folio_capture.export import atomic_write, batch_zip, qa_batch_zip
 from folio_capture.sources import ingest_images
 from folio_capture.store import Store
 from folio_capture.vision import entry_signals
@@ -153,6 +155,42 @@ def read_artifact(path):
     return resolved.read_bytes()
 
 
+QA_DEFAULT_ROOT = ROOT.parent / "lpsdemointelligentqa" / "sample_delivery"
+
+
+def qa_delivery_root():
+    """The folder the QA workspace ingests from. QA_DELIVERY_ROOT overrides the default."""
+    configured = os.getenv("QA_DELIVERY_ROOT")
+    if not configured:
+        return QA_DEFAULT_ROOT
+    path = Path(configured).expanduser()
+    return path if path.is_absolute() else (ROOT / path).resolve()
+
+
+def read_page(directory, page):
+    return read_artifact(str(Path(directory) / "pages" / f"page-{page:04d}.png"))
+
+
+def push_to_qa(batch_id, batch, folios):
+    """Write a finished batch into the QA delivery root.
+
+    The QA ingester treats every folder directly under its root as one batch and reads the
+    folios from the ZIPs inside it, so this writes
+    ``<QA_DELIVERY_ROOT>/Batch_<id>/delivery.zip`` holding each folio's values CSV,
+    coordinate CSV and rendered page images, plus the batch manifest.
+    """
+    root = qa_delivery_root()
+    batch_name = f"Batch_{batch_id[:8]}"
+    target = root / batch_name
+    target.mkdir(parents=True, exist_ok=True)
+    manifest = {"batch_id": batch_id, "version": "current", "batch_name": batch_name,
+                "source_ids": batch["source_ids"], "completed": batch["completed"],
+                "errors": batch["errors"], "schema_hash": batch["schema_hash"],
+                "revisions": {f["source_id"]: f["revision"] for f in folios}}
+    atomic_write(target / "delivery.zip", qa_batch_zip(folios, manifest, read_page))
+    return {"batch": batch_name, "folder": str(target), "zip": "delivery.zip", "folios": len(folios)}
+
+
 def ingest_pdf(filename, content, preferred_id=None):
     from pdf_to_folio import convert_pdf
     digest = hashlib.sha256(content).hexdigest()
@@ -224,6 +262,7 @@ def build():
         read_artifact,
         frontend=str(frontend) if frontend.exists() else None,
         ingest_folio=ingest_folio,
+        push_to_qa=push_to_qa,
     )
 
 

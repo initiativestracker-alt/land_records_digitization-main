@@ -32,7 +32,7 @@ class ReviewRequest(BaseModel):
     action: dict
 
 
-def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, read_artifact, frontend=None, ingest_folio=None):
+def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, read_artifact, frontend=None, ingest_folio=None, push_to_qa=None):
     username, password = os.environ.get("APP_USERNAME"), os.environ.get("APP_PASSWORD")
     if not username or not password or len(password) < 16:
         raise RuntimeError("APP_USERNAME and a strong APP_PASSWORD must be configured")
@@ -260,6 +260,13 @@ def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, re
                     "revisions": {f["source_id"]: f["revision"] for f in values}}
         return Response(batch_zip(values, manifest), media_type="application/zip",
                         headers={"Content-Disposition": f'attachment; filename="folios-{batch_id[:8]}-{version}.zip"'})
+
+    @app.post("/api/batches/{batch_id}/push-to-qa")
+    async def push_qa(batch_id: str):
+        if push_to_qa is None: raise HTTPException(503, "QA delivery is not configured")
+        batch = await downloadable(batch_id, "current")
+        values = await call("folios", batch_id=batch_id, version="current")
+        return await asyncio.to_thread(push_to_qa, batch_id, batch, values)
 
     frontend = Path(frontend or Path(__file__).resolve().parent.parent / "frontend/dist")
     if (frontend / "assets").exists():

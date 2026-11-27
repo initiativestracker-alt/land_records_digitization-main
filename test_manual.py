@@ -23,6 +23,9 @@ def main():
     top = sheets['Transfer of Part']
     assert top[0] == [None,None,'Page No',1] and top[1][-1] == 2
     assert top[3][-1] == 'source' and top[6][-1] == 'Blank'
+    assert any(row[1:3] == ['FT_TOP_PART_OR_ENTRY','ENTRY_NUMBER'] for row in top)
+    land = sheets['Description of Land']
+    assert any(row[1:3] == ['FT_DESCRIPTION_OF_LAND_ENTRY','Entry Number'] for row in land)
     from io import BytesIO
     from openpyxl import load_workbook
     before = deepcopy(folio)

@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+import re
 from copy import deepcopy
 from pathlib import Path
 import zipfile
@@ -125,5 +126,34 @@ def batch_zip(folios, manifest):
         for folio in folios:
             archive.writestr(f"{folio['source_id']}.csv", csv_bytes(folio))
             archive.writestr(f"{folio['source_id']}-coordinates.csv", coordinates_csv_bytes([folio]))
+        archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+    return out.getvalue()
+
+
+HASH_SUFFIX = re.compile(r"-[0-9a-f]{12}$")
+
+
+def qa_base(source_id):
+    """The folio base the QA ingester derives: the source id without its content hash."""
+    return HASH_SUFFIX.sub("", source_id)
+
+
+def qa_batch_zip(folios, manifest, read_page):
+    """Delivery for the QA workspace: values, coordinates and page images per folio.
+
+    ``read_page(directory, page)`` returns the PNG bytes of one rendered page. Page images
+    are named ``{base}_p{page}.png`` so the QA ingester groups them with the folio's
+    ``{source_id}.csv`` and ``{source_id}-coordinates.csv``: it strips the producer's
+    ``-<12 hex>`` hash from a CSV base but not from a name ending in ``_p{n}``, so the
+    images use the already-stripped base.
+    """
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for folio in folios:
+            archive.writestr(f"{folio['source_id']}.csv", csv_bytes(folio))
+            archive.writestr(f"{folio['source_id']}-coordinates.csv", coordinates_csv_bytes([folio]))
+            base = qa_base(folio["source_id"])
+            for page in range(1, len(folio["pages"]) + 1):
+                archive.writestr(f"{base}_p{page}.png", read_page(folio["directory"], page))
         archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
     return out.getvalue()

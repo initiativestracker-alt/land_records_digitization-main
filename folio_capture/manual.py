@@ -314,6 +314,9 @@ def manual_sheets(folios):
     A land entry with repeated parcels becomes one column per child record.
     """
     layout = json.loads(Path(__file__).with_name("manual_layout.json").read_text())
+    lps_field_names = json.loads(
+        Path(__file__).with_name("manual_field_names_lps.json").read_text(encoding="utf-8")
+    )
     columns = {sheet: [] for sheet in layout}
     named_folios = any(f.get("source_kind") == "image_folio" for f in folios)
     for folio in sorted(folios, key=lambda f: f["source_id"]):
@@ -353,7 +356,17 @@ def manual_sheets(folios):
     for sheet, fields in layout.items():
         labels = [[None, None, "Page No"], [None, None, "Entry No"]]
         if named_folios: labels.append([None, None, "Folio Name"])
-        labels.extend([["#", "TABLE_NAME", "FIELD_NAME"], *fields])
+        lps_fields = [
+            [
+                number,
+                table,
+                lps_field_names.get(sheet, {}).get(
+                    f"{str(table).strip()}.{str(field).strip()}", field
+                ),
+            ]
+            for number, table, field in fields
+        ]
+        labels.extend([["#", "TABLE_NAME", "FIELD_NAME"], *lps_fields])
         result[sheet] = [row + [column[i] for column in columns[sheet]] for i, row in enumerate(labels)]
     return result
 

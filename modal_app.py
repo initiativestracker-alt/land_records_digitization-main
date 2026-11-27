@@ -15,6 +15,7 @@ ROOT = Path(__file__).parent
 app = modal.App("folio-digitization")
 artifacts = modal.Volume.from_name("folio-artifacts", create_if_missing=True)
 state_volume = modal.Volume.from_name("folio-state", create_if_missing=True)
+qa_delivery = modal.Volume.from_name("folio-qa-delivery", create_if_missing=True)
 ocr_models = modal.Volume.from_name("folio-ocr-models", create_if_missing=True)
 gemini_secret = modal.Secret.from_name("folio-gemini")
 login_secret = modal.Secret.from_name("folio-login")
@@ -27,6 +28,8 @@ cpu = (modal.Image.debian_slim(python_version="3.12")
        .add_local_file(str(schema_file), "/app/schema.xlsx")
        .add_local_python_source("folio_capture")
        .add_local_file(str(ROOT / 'folio_capture/manual_layout.json'), '/root/folio_capture/manual_layout.json')
+       .add_local_file(str(ROOT / 'folio_capture/manual_field_names_lps.json'),
+                       '/root/folio_capture/manual_field_names_lps.json')
        .add_local_file(str(ROOT / "pdf_to_folio.py"), "/root/pdf_to_folio.py"))
 web_image = cpu
 if (ROOT / "frontend/dist").exists():
@@ -212,7 +215,8 @@ def extract_again(batch_id, source_id, entry_id, revision):
         action={"kind": "reextract_result", "entry_id": entry_id, "entry": result})
 
 
-@app.function(image=web_image, secrets=[login_secret], volumes={"/artifacts": artifacts}, max_containers=1)
+@app.function(image=web_image, secrets=[login_secret], volumes={"/artifacts": artifacts, "/qa": qa_delivery},
+              max_containers=1)
 @modal.concurrent(max_inputs=20)
 @modal.asgi_app(label="folio-review")
 def web():
@@ -226,12 +230,29 @@ def web():
         with read_lock:
             artifacts.reload()
             return resolved.read_bytes()
+    def read_page(directory, page):
+        return read(str(Path(directory) / "pages" / f"page-{page:04d}.png"))
+    def push_to_qa(batch_id, batch, folios):
+        # The QA workspace ingests every folder directly under its root as one batch. The web
+        # container cannot reach the operator's disk, so the delivery lands on a Modal volume
+        # that is pulled with `modal volume get folio-qa-delivery`.
+        from folio_capture.export import atomic_write, qa_batch_zip
+        batch_name = f"Batch_{batch_id[:8]}"
+        target = Path("/qa") / batch_name
+        target.mkdir(parents=True, exist_ok=True)
+        manifest = {"batch_id": batch_id, "version": "current", "batch_name": batch_name,
+                    "source_ids": batch["source_ids"], "completed": batch["completed"],
+                    "errors": batch["errors"], "schema_hash": batch["schema_hash"],
+                    "revisions": {f["source_id"]: f["revision"] for f in folios}}
+        atomic_write(target / "delivery.zip", qa_batch_zip(folios, manifest, read_page))
+        qa_delivery.commit()
+        return {"batch": batch_name, "folder": f"/qa/{batch_name}", "zip": "delivery.zip", "folios": len(folios)}
     def cancel(batch):
         if batch.get("worker_id"):
             modal.FunctionCall.from_id(batch["worker_id"]).cancel()
     return create_app(state.call.remote, lambda bid, attempt: run_batch.spawn(bid, attempt).object_id,
         ingest.remote, lambda b,s,e,r: extract_again.spawn(b,s,e,r).object_id, cancel, read,
-        frontend="/app/frontend", ingest_folio=ingest_folio.remote)
+        frontend="/app/frontend", ingest_folio=ingest_folio.remote, push_to_qa=push_to_qa)
 
 
 @app.local_entrypoint()
