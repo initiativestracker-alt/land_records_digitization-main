@@ -118,6 +118,14 @@ class Store:
             batch.update(status="interrupted", updated=now())
             save_batch(batch)
             return batch
+        if operation == "delete_batch":
+            batch = load("batches", "id", args["id"])
+            if batch["status"] in {"queued", "running"}:
+                raise Conflict("Interrupt the active batch before deleting it")
+            db.execute("DELETE FROM folios WHERE batch_id=?", (args["id"],))
+            db.execute("DELETE FROM audit WHERE batch_id=?", (args["id"],))
+            db.execute("DELETE FROM batches WHERE id=?", (args["id"],))
+            return batch
         if operation == "put_folio":
             folio = args["folio"]
             batch = load("batches", "id", folio["batch_id"])

@@ -11,8 +11,38 @@ from folio_capture.annotations import locate
 from test_pdf_to_folio import check
 
 
+def check_orientation():
+    from folio_capture.vision import orient_box
+    page = {'tesseract': {'words': [
+        {'text': 'TRANSFER', 'box': [180, 490, 300, 512]},
+        {'text': 'OF', 'box': [308, 490, 340, 512]},
+        {'text': 'PART', 'box': [348, 490, 420, 512]}]}}
+    # The model returned [top,left,bottom,right]; OCR reading order confirms the horizontal box.
+    assert orient_box([490, 180, 512, 420], page, ['TRANSFER OF PART']) == [180.0, 490.0, 420.0, 512.0]
+    # A correctly oriented box is never rotated.
+    assert orient_box([180, 490, 420, 512], page, ['TRANSFER OF PART']) == [180.0, 490.0, 420.0, 512.0]
+    # Without matching OCR text there is no evidence, so the box is untouched.
+    assert orient_box([490, 180, 512, 420], page, ['UNRELATED']) == [490.0, 180.0, 512.0, 420.0]
+    # Replacing an already-swapped box is a no-op, so a re-run is idempotent.
+    once = orient_box([490, 180, 512, 420], page, ['TRANSFER OF PART'])
+    assert orient_box(once, page, ['TRANSFER OF PART']) == once
+    # A box whose swap would be degenerate is returned unchanged.
+    assert orient_box([0, 0, 1000, 1000], page, ['TRANSFER OF PART']) == [0.0, 0.0, 1000.0, 1000.0]
+    sample = Path('extracted.json')
+    if sample.exists():
+        folio = json.loads(sample.read_text(encoding='utf-8'))
+        pages = folio['pages']
+        entry = folio['entries'][2]
+        assert orient_box(entry['regions'][0]['box'], pages[0], [entry['label'], entry['new_folio_hint']]) == [154.0, 478.0, 970.0, 608.0]
+        assert orient_box(folio['metadata_sources'][0]['box'], pages[0], list(folio['metadata'].values())) == [160.0, 85.0, 850.0, 222.0]
+        evidence = entry['field_evidence']['FT_FOLIO_TEXT[0].FT_ENTRY_TEXT_TYPE_NAME']
+        transfer = evidence['sources'][0]
+        assert orient_box(transfer['box'], pages[0], [transfer['quote'], evidence['value'] or '']) == [175.0, 486.0, 344.0, 501.0]
+
+
 def main():
     check()
+    check_orientation()
     wrong_box = {'box': [170, 475, 182, 520], 'quote': '1978'}
     page_ocr = {'tesseract': {'words': [{'text': '1978', 'box': [280, 250, 330, 265]}]}}
     assert locate(wrong_box, '1978', page_ocr) == [
@@ -69,9 +99,9 @@ def main():
         from folio_capture.engine import process_folio
         page_dir=Path(root)/'source';page_dir.mkdir();(page_dir/'page-0001.pdf').write_bytes(b'test fixture')
         source={'id':'fixture','filename':'fixture.pdf','hash':'fixture','pages_path':str(page_dir)}
-        inventory={'metadata':{'folio_number':'123','county':'Antrim'},'metadata_sources':[],
+        inventory={'metadata':{'folio_number':'123','county':'Antrim'},'metadata_sources':[],'metadata_evidence':{},
             'entries':[{'key':str(i),'parent_key':('self' if i==0 else 'shared' if i<3 else ''),'entry_type':'Description of Land','status':'',
-                        'regions':[{'page':1,'box':[0,0,1000,1000]}]} for i in range(6)],
+                        'label':'','new_folio_hint':'','regions':[{'page':1,'box':[0,0,1000,1000]}]} for i in range(6)],
             'excluded_regions':[],'notes':[]}
         def extract(e,f,d):
             e['attributes']={'FT_FOLIO_TEXT':[{'REG_ON_FIRST_REG':'N'}]}

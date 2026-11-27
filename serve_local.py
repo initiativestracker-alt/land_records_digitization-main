@@ -37,6 +37,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import threading
 import uuid
@@ -191,6 +192,17 @@ def push_to_qa(batch_id, batch, folios):
     return {"batch": batch_name, "folder": str(target), "zip": "delivery.zip", "folios": len(folios)}
 
 
+def delete_batch_files(batch_id, batch):
+    """Remove a deleted batch's disk artifacts and its QA delivery folder.
+
+    The QA workspace ingests every folder directly under its delivery root, so
+    dropping ``sample_delivery/Batch_<id8>`` and re-running ``qa_ingest.py``
+    (automatic via the systemd path unit on the VM) removes the batch from QA.
+    """
+    shutil.rmtree(RESULTS / batch_id, ignore_errors=True)
+    shutil.rmtree(qa_delivery_root() / f"Batch_{batch_id[:8]}", ignore_errors=True)
+
+
 def ingest_pdf(filename, content, preferred_id=None):
     from pdf_to_folio import convert_pdf
     digest = hashlib.sha256(content).hexdigest()
@@ -263,6 +275,7 @@ def build():
         frontend=str(frontend) if frontend.exists() else None,
         ingest_folio=ingest_folio,
         push_to_qa=push_to_qa,
+        delete_batch=delete_batch_files,
     )
 
 

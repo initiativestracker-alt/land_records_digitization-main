@@ -4,6 +4,7 @@ import csv
 import io
 import math
 from pathlib import Path
+import re
 import subprocess
 
 import cv2
@@ -28,6 +29,48 @@ def inside(word_box, region):
     area = max(1e-6, (x1 - x0) * (y1 - y0))
     overlap = max(0, min(x1, rx1) - max(x0, rx0)) * max(0, min(y1, ry1) - max(y0, ry0))
     return overlap / area >= 0.6
+
+
+def swapped(box):
+    """Corner-wise X/Y swap: the order a model returns as [top,left,bottom,right]."""
+    return [box[1], box[0], box[3], box[2]]
+
+
+def page_words(page):
+    return page.get("tesseract", {}).get("words", []) + page.get("paddle", {}).get("words", [])
+
+
+STOPWORDS = frozenset({"A", "AN", "AND", "AS", "AT", "BE", "BY", "FOR", "IN", "IS", "OF",
+                       "ON", "OR", "THE", "TO", "WITH"})
+
+
+def _tokenize(text):
+    return {clean for word in str(text).split() if (clean := re.sub(r"\W", "", word).upper())}
+
+
+def _matches(box, words, wanted):
+    """Count distinct expected tokens that OCR places inside the box."""
+    found = {token for word in words if inside(word["box"], box) for token in _tokenize(word["text"])}
+    return len(found & wanted)
+
+
+def orient_box(box, page, texts=()):
+    """Undo a model's [top,left,bottom,right] order only when OCR positions confirm it.
+
+    The box is swapped only when the swapped rectangle captures strictly more of the expected
+    text (drawn from `texts`) than the box as given. A box without decisive OCR evidence is
+    returned unchanged, so a correctly oriented box is never rotated and re-runs are idempotent.
+    """
+    box = rectangle(box)
+    try:
+        candidate = rectangle(swapped(box))
+    except ValueError:
+        return box
+    wanted = set().union(*(_tokenize(text) for text in texts)) - STOPWORDS
+    if not wanted:
+        return box
+    words = page_words(page)
+    return candidate if _matches(candidate, words, wanted) > _matches(box, words, wanted) else box
 
 
 def render_page(pdf, destination):

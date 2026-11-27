@@ -19,10 +19,10 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 from .checks import validate_entry
 from .export import atomic_write
 from .schema import capture_schema, default_value, is_lookup, TYPES
-from .vision import entry_signals, inside, rectangle, render_page, tesseract_page, uncovered
+from .vision import entry_signals, inside, orient_box, rectangle, render_page, tesseract_page, uncovered
 from .sources import source_pages, prepare_page, entry_image_names
 
-PIPELINE_VERSION = "folio-v3-image-input"
+PIPELINE_VERSION = "folio-v4-box-orientation"
 ENTRY_WORKERS = 12
 
 
@@ -155,6 +155,22 @@ def image_parts(directory, regions=None):
     return parts
 
 
+def orient_boxes(regions, pages, texts=lambda region: ()):
+    """Undo a model's X/Y-transposed box on each region where OCR positions confirm it."""
+    for region in regions:
+        number = region["page"]
+        if 1 <= number <= len(pages):
+            region["box"] = orient_box(region["box"], pages[number - 1], texts(region))
+
+
+def orient_sources(result, pages):
+    """Undo X/Y-transposed field-source boxes in an Extraction result where OCR confirms it."""
+    for record in result["records"]:
+        for field in record["fields"]:
+            orient_boxes(field["sources"], pages,
+                         lambda source, value=field["value"]: [source["quote"], value or ""])
+
+
 REGISTRATION_FIELDS = {'REG_ON_FIRST_REG', 'REGISTERED_DATE_DD', 'REGISTERED_DATE_MM', 'REGISTERED_DATE_YYYY'}
 
 
@@ -258,6 +274,7 @@ Do not transcribe cancellation/suppressed entries. Generic flags are not folio-g
             "Do not invent parents or use database IDs as local parent links. Prior output: " + json.dumps(result),
             parts, Extraction)
         usage.extend(retry_usage)
+    orient_sources(result, folio["pages"])
     suspect = [r for r in result['records'] if r['table']=='FT_FOLIO_TEXT'
                and registration_outside_entry(r, entry['regions'])]
     if suspect:
@@ -285,6 +302,7 @@ Do not transcribe cancellation/suppressed entries. Generic flags are not folio-g
             original['fields'] = [f for f in original['fields'] if f['name'] not in REGISTRATION_FIELDS] + record['fields']
         result['notes'].extend(review['notes'])
         usage.extend(retry_usage)
+    orient_sources(result, folio["pages"])
     attrs, evidence, relationships, local_ids = {}, {}, [], set()
     for record in result["records"]:
         table = record["table"]
@@ -411,7 +429,15 @@ never for legal body/margin entries. Metadata sources must locate actual header 
 Any SEE FOLIO CONTINUATION without matching supplied continuation must be noted as a gap.
 OCR/layout hints (may contain errors): {json.dumps([{'page':p['page'], 'layout':p['paddle'].get('layout',[]), 'tables':p['paddle'].get('tables',[]), 'text':' '.join(w['text'] for w in p['tesseract']['words'])} for p in pages])}
 """
-    return model_json(prompt, image_parts(page_dir), Inventory)
+    result, usage = model_json(prompt, image_parts(page_dir), Inventory)
+    orient_boxes(result["metadata_sources"], pages, lambda region: list(result["metadata"].values()))
+    for field, evidence in result["metadata_evidence"].items():
+        orient_boxes(evidence, pages,
+                     lambda region, field=field: [region["quote"], result["metadata"].get(field, "")])
+    for entry in result["entries"]:
+        orient_boxes(entry["regions"], pages,
+                     lambda region, entry=entry: [entry["label"], entry["new_folio_hint"]])
+    return result, usage
 
 
 def process_folio(source, batch_id, directory, gpu_ocr, progress=lambda stage: None):

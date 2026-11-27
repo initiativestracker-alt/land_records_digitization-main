@@ -32,7 +32,7 @@ class ReviewRequest(BaseModel):
     action: dict
 
 
-def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, read_artifact, frontend=None, ingest_folio=None, push_to_qa=None):
+def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, read_artifact, frontend=None, ingest_folio=None, push_to_qa=None, delete_batch=None):
     username, password = os.environ.get("APP_USERNAME"), os.environ.get("APP_PASSWORD")
     if not username or not password or len(password) < 16:
         raise RuntimeError("APP_USERNAME and a strong APP_PASSWORD must be configured")
@@ -268,6 +268,13 @@ def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, re
         batch = await downloadable(batch_id, "current")
         values = await call("folios", batch_id=batch_id, version="current")
         return await asyncio.to_thread(push_to_qa, batch_id, batch, values)
+
+    @app.delete("/api/batches/{batch_id}")
+    async def delete(batch_id: str):
+        batch = await call("delete_batch", id=batch_id)
+        if delete_batch is not None:
+            await asyncio.to_thread(delete_batch, batch_id, batch)
+        return {"deleted": batch_id}
 
     frontend = Path(frontend or Path(__file__).resolve().parent.parent / "frontend/dist")
     if (frontend / "assets").exists():
