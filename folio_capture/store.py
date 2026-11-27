@@ -17,6 +17,96 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def record_history_event(db, source_id, event_type, batch_id=None, actor="system", details=None, created=None):
+    event = {
+        "id": uuid.uuid4().hex,
+        "time": created or now(),
+        "type": event_type,
+        "actor": actor,
+        "batch_id": batch_id,
+        "details": details or {},
+    }
+    db.execute("INSERT INTO history_events VALUES (?,?,?,?,?,?,?)",
+               (event["id"], event["time"], batch_id, source_id, event_type, actor, json.dumps(event)))
+    return event
+
+
+def audit_history_event(audit, batch_id, source_id):
+    action = audit.get("action", {})
+    kind = action.get("kind", "change")
+    before = audit.get("before", {})
+    after = audit.get("after", {})
+    entry_id = action.get("entry_id", "")
+    before_entry = next((entry for entry in before.get("entries", []) if entry.get("id") == entry_id), {})
+    after_entry = next((entry for entry in after.get("entries", []) if entry.get("id") == entry_id), {})
+    details = {"kind": kind, "entry_id": entry_id}
+
+    if kind == "metadata":
+        changes = [
+            {"field": field, "before": before.get("metadata", {}).get(field, ""),
+             "after": after.get("metadata", {}).get(field, "")}
+            for field in action.get("values", {})
+            if before.get("metadata", {}).get(field, "") != after.get("metadata", {}).get(field, "")
+        ]
+        details.update(summary="Updated folio identity" if changes else "Confirmed folio identity",
+                       changes=changes)
+    elif kind == "edit":
+        changes = []
+        for field in ("entry_type", "status", "regions", "review_note"):
+            old, new = before_entry.get(field), after_entry.get(field)
+            if old != new:
+                changes.append({"field": field, "before": old, "after": new})
+        old_attrs = before_entry.get("attributes", {})
+        new_attrs = after_entry.get("attributes", {})
+        for table in sorted(set(old_attrs) | set(new_attrs)):
+            old_rows = old_attrs.get(table, [])
+            new_rows = new_attrs.get(table, [])
+            for index in range(max(len(old_rows), len(new_rows))):
+                old_row = old_rows[index] if index < len(old_rows) else {}
+                new_row = new_rows[index] if index < len(new_rows) else {}
+                for field in sorted(set(old_row) | set(new_row)):
+                    if field.startswith("_"):
+                        continue
+                    old, new = old_row.get(field), new_row.get(field)
+                    if old != new:
+                        changes.append({"field": f"{table}[{index}].{field}", "before": old, "after": new})
+        details.update(summary=f"Edited {after_entry.get('entry_type', before_entry.get('entry_type', 'entry'))}",
+                       entry_type=after_entry.get("entry_type", before_entry.get("entry_type", "")),
+                       changes=changes[:200], note=action.get("note", ""))
+    elif kind == "approve":
+        details.update(summary=f"Approved {before_entry.get('entry_type', 'entry')}",
+                       entry_type=before_entry.get("entry_type", ""), note=action.get("note", ""))
+    elif kind == "add":
+        details.update(summary=f"Added {action.get('entry_type', 'entry')}",
+                       entry_type=action.get("entry_type", ""))
+    elif kind == "split":
+        details.update(summary="Split an entry into separate regions",
+                       region_count=len(action.get("regions", [])))
+    elif kind == "merge":
+        details.update(summary="Merged entries",
+                       entry_count=len(action.get("entry_ids", [])))
+    elif kind == "acknowledge_issues":
+        details.update(summary="Acknowledged structural issues", note=action.get("note", ""))
+    elif kind == "reextract_result":
+        replacement = action.get("entry", {})
+        details.update(summary="Re-extracted entry fields",
+                       entry_type=replacement.get("entry_type", before_entry.get("entry_type", "")),
+                       tables=list(replacement.get("attributes", {})),
+                       extraction_error=replacement.get("extraction_error", ""))
+    else:
+        details["summary"] = f"Saved {kind.replace('_', ' ')}"
+
+    return {
+        "id": audit.get("id", uuid.uuid4().hex),
+        "time": audit.get("time", ""),
+        "type": "review_action",
+        "actor": audit.get("reviewer", "unknown"),
+        "batch_id": batch_id,
+        "revision": audit.get("revision"),
+        "details": details,
+    }
+
+
 class Conflict(ValueError):
     pass
 
@@ -34,6 +124,9 @@ class Store:
                     extracted TEXT NOT NULL, PRIMARY KEY(batch_id,source_id));
                 CREATE TABLE IF NOT EXISTS audit(id TEXT PRIMARY KEY, created TEXT, batch_id TEXT,
                     source_id TEXT, payload TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS history_events(id TEXT PRIMARY KEY, created TEXT NOT NULL,
+                    batch_id TEXT, source_id TEXT NOT NULL, event_type TEXT NOT NULL, actor TEXT NOT NULL,
+                    payload TEXT NOT NULL);
             """)
 
     @contextmanager
@@ -71,6 +164,12 @@ class Store:
             source = {**args["source"], "uploaded_at": now()}
             db.execute("INSERT INTO sources VALUES (?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
                        (source["id"], json.dumps(source)))
+            record_history_event(db, source["id"], "source_uploaded", actor="system",
+                                 details={"filename": source.get("filename", ""),
+                                          "kind": source.get("kind", "pdf"),
+                                          "page_count": source.get("page_count", 0),
+                                          "hash": source.get("hash", "")},
+                                 created=source["uploaded_at"])
             return source
         if operation == "batches":
             return sorted([json.loads(r[0]) for r in db.execute("SELECT payload FROM batches")],
@@ -88,6 +187,11 @@ class Store:
                      "schema_hash": capture_schema()["hash"], "downloads_ready": False,
                      "automatic_acceptance": False, "target_accuracy": .995, "attempt": 1}
             db.execute("INSERT INTO batches VALUES (?,?)", (batch["id"], json.dumps(batch)))
+            for source_id in ids:
+                record_history_event(db, source_id, "batch_queued", batch_id=batch["id"],
+                                     actor=args.get("actor", "system"),
+                                     details={"attempt": batch["attempt"], "status": batch["status"]},
+                                     created=batch["created"])
             return batch
         if operation == "batch":
             return load("batches", "id", args["id"])
@@ -95,11 +199,23 @@ class Store:
             batch = load("batches", "id", args["id"])
             if args.get("attempt", batch["attempt"]) != batch["attempt"]:
                 raise Conflict("Stale worker attempt")
+            previous_status = batch.get("status")
+            previous_stage = batch.get("progress", {}).get(args.get("source_id"))
             if "source_id" in args:
                 batch["progress"][args["source_id"]] = args.get("stage", "working")
             batch.update(args.get("changes", {}))
             batch["updated"] = now()
             save_batch(batch)
+            actor = args.get("actor", "worker")
+            if "source_id" in args and previous_stage != args.get("stage"):
+                record_history_event(db, args["source_id"], "processing_stage", batch_id=batch["id"],
+                                     actor=actor, details={"stage": args.get("stage", "working"),
+                                                           "attempt": batch["attempt"]})
+            if previous_status != batch.get("status"):
+                for source_id in batch["source_ids"]:
+                    record_history_event(db, source_id, "batch_status", batch_id=batch["id"],
+                                         actor=actor, details={"status": batch["status"],
+                                                               "attempt": batch["attempt"]})
             return batch
         if operation == "resume_batch":
             batch = load("batches", "id", args["id"])
@@ -112,6 +228,10 @@ class Store:
             batch.update(status="queued", downloads_ready=False, errors={}, attempt=batch["attempt"] + 1,
                          updated=now())
             save_batch(batch)
+            for source_id in batch["source_ids"]:
+                record_history_event(db, source_id, "batch_resumed", batch_id=batch["id"],
+                                     actor=args.get("actor", "system"),
+                                     details={"attempt": batch["attempt"]})
             return batch
         if operation == "recover_batch":
             batch = load("batches", "id", args["id"])
@@ -122,8 +242,11 @@ class Store:
             batch = load("batches", "id", args["id"])
             if batch["status"] in {"queued", "running"}:
                 raise Conflict("Interrupt the active batch before deleting it")
+            for source_id in batch["source_ids"]:
+                record_history_event(db, source_id, "batch_deleted", batch_id=batch["id"],
+                                     actor=args.get("actor", "system"),
+                                     details={"status": batch["status"], "attempt": batch["attempt"]})
             db.execute("DELETE FROM folios WHERE batch_id=?", (args["id"],))
-            db.execute("DELETE FROM audit WHERE batch_id=?", (args["id"],))
             db.execute("DELETE FROM batches WHERE id=?", (args["id"],))
             return batch
         if operation == "put_folio":
@@ -144,6 +267,11 @@ class Store:
             batch["errors"].pop(folio["source_id"], None)
             batch["updated"] = now()
             save_batch(batch)
+            record_history_event(db, folio["source_id"], "folio_extraction_completed",
+                                 batch_id=folio["batch_id"], actor="worker",
+                                 details={"entry_count": len(folio.get("entries", [])),
+                                          "revision": folio.get("revision", 1),
+                                          "attempt": batch["attempt"]})
             return folio
         if operation in {"folio", "folios"}:
             column = "extracted" if args.get("version") == "extracted" else "payload"
@@ -160,6 +288,39 @@ class Store:
             return [json.loads(row[0]) for row in db.execute(
                 "SELECT payload FROM audit WHERE batch_id=? AND source_id=? ORDER BY created",
                 (args["batch_id"], args["source_id"]))]
+        if operation == "source_history":
+            source_id = args["id"]
+            source = load("sources", "id", source_id)
+            events = [json.loads(row[0]) for row in db.execute(
+                "SELECT payload FROM history_events WHERE source_id=?", (source_id,))]
+            if not any(event["type"] == "source_uploaded" for event in events):
+                events.append({"id": f"legacy-upload-{source_id}", "time": source.get("uploaded_at", ""),
+                               "type": "source_uploaded", "actor": "system", "batch_id": None,
+                               "details": {"filename": source.get("filename", ""),
+                                           "kind": source.get("kind", "pdf"),
+                                           "page_count": source.get("page_count", 0),
+                                           "hash": source.get("hash", ""),
+                                           "legacy": True}})
+
+            batches = [json.loads(row[0]) for row in db.execute("SELECT payload FROM batches")]
+            relevant_batches = [batch for batch in batches if source_id in batch.get("source_ids", [])]
+            known_batch_events = {event.get("batch_id") for event in events if event.get("type") == "batch_queued"}
+            for batch in relevant_batches:
+                if batch["id"] not in known_batch_events:
+                    events.append({"id": f"legacy-batch-{batch['id']}", "time": batch.get("created", ""),
+                                   "type": "batch_queued", "actor": "system", "batch_id": batch["id"],
+                                   "details": {"status": batch.get("status", ""),
+                                               "legacy": True}})
+
+            for row in db.execute("SELECT payload,batch_id,source_id FROM audit WHERE source_id=?", (source_id,)):
+                audit, batch_id, _ = row
+                events.append(audit_history_event(json.loads(audit), batch_id, source_id))
+            events.sort(key=lambda event: (event.get("time", ""), event.get("id", "")))
+            return {"source": source, "events": events}
+        if operation == "record_history_event":
+            return record_history_event(db, args["source_id"], args["event_type"],
+                                        batch_id=args.get("batch_id"), actor=args.get("actor", "system"),
+                                        details=args.get("details", {}))
         if operation == "review":
             action_id = args["action_id"]
             old = db.execute("SELECT payload,batch_id,source_id FROM audit WHERE id=?", (action_id,)).fetchone()

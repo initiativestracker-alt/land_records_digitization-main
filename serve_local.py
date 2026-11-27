@@ -106,6 +106,9 @@ def extract_folio(source_id, batch_id, attempt):
         # Private diagnostics stay in the server log; the public error carries no credentials.
         import traceback
         traceback.print_exc()
+        store.call("record_history_event", source_id=source_id, batch_id=batch_id,
+                   event_type="folio_extraction_failed", actor="worker",
+                   details={"attempt": attempt, "error_type": type(error).__name__})
         return {"source_id": source_id, "ok": False,
                 "error": f"{type(error).__name__}: extraction did not finish; retry or inspect the server log"}
 
@@ -223,7 +226,7 @@ def ingest_pdf(filename, content, preferred_id=None):
     target = root / "pages" / "source"
     if not target.exists():
         convert_pdf(pdf, root / "pages")
-    source = {"id": source_id, "filename": Path(filename).name, "hash": digest,
+    source = {"id": source_id, "filename": Path(filename).name, "kind": "pdf", "hash": digest,
               "page_count": count, "pages_path": str(target), "pdf_path": str(pdf)}
     return store.call("put_source", source=source)
 
@@ -235,6 +238,9 @@ def ingest_folio(folio_name, files):
 def _reextract(batch_id, source_id, entry_id, revision):
     folio = store.call("folio", batch_id=batch_id, source_id=source_id)
     if folio["revision"] != revision:
+        store.call("record_history_event", source_id=source_id, batch_id=batch_id,
+                   event_type="entry_reextract_abandoned", actor="worker",
+                   details={"entry_id": entry_id, "reason": "revision_changed"})
         return {"error": "Revision changed; retry from refreshed page"}
     entry = next(e for e in folio["entries"] if e["id"] == entry_id)
     try:
@@ -251,14 +257,21 @@ def _reextract(batch_id, source_id, entry_id, revision):
         result["attributes"] = {}
         result["field_evidence"] = {}
         result["relationships"] = []
-    return store.call("review", batch_id=batch_id, source_id=source_id, revision=revision,
-                      action_id=uuid.uuid4().hex, reviewer="extraction-worker",
-                      action={"kind": "reextract_result", "entry_id": entry_id, "entry": result})
+    saved = store.call("review", batch_id=batch_id, source_id=source_id, revision=revision,
+                       action_id=uuid.uuid4().hex, reviewer="extraction-worker",
+                       action={"kind": "reextract_result", "entry_id": entry_id, "entry": result})
+    store.call("record_history_event", source_id=source_id, batch_id=batch_id,
+               event_type="entry_reextract_completed", actor="worker",
+               details={"entry_id": entry_id, "extraction_error": result.get("extraction_error", "")})
+    return saved
 
 
 def reextract(batch_id, source_id, entry_id, revision):
     worker_id = uuid.uuid4().hex
     cancellations[worker_id] = threading.Event()
+    store.call("record_history_event", source_id=source_id, batch_id=batch_id,
+               event_type="entry_reextract_started", actor="worker",
+               details={"entry_id": entry_id, "revision": revision})
     threading.Thread(target=_reextract, args=(batch_id, source_id, entry_id, revision), daemon=True).start()
     return worker_id
 

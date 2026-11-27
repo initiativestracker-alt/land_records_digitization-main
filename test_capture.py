@@ -56,14 +56,16 @@ def main():
     with tempfile.TemporaryDirectory() as root:
         store=Store(Path(root)/'state.db')
         store.call('put_source', source={'id':'parcel','filename':'parcel.pdf','hash':'abc','page_count':1})
-        batch=store.call('create_batch',source_ids=['parcel'])
+        batch=store.call('create_batch',source_ids=['parcel'],actor='test')
         bid=batch['id']
+        store.call('update_batch',id=bid,changes={'status':'running'},actor='worker')
+        store.call('update_batch',id=bid,source_id='parcel',stage='Rendering and OCR')
         entry={'id':'entry','entry_type':'Description of Land','status':'','regions':[{'page':1,'box':[0,0,1000,1000]}], 'attributes':{'FT_FOLIO_TEXT':[{'REG_ON_FIRST_REG':'N'}]},'field_evidence':{},'relationships':[],'reasons':[],'review_status':'needs_review'}
         folio={'batch_id':bid,'source_id':'parcel','source_filename':'parcel.pdf','revision':1,'metadata':{'folio_number':'123'},'pages':[{}],'entries':[entry],'issues':[],'directory':root}
         store.call('put_folio', folio=folio, attempt=1)
         extracted=csv_bytes(folio)
         client=TestClient(create_app(store.call,lambda *a:'worker',lambda *a:None,lambda *a:'task',lambda *a:None,lambda p:b'PK-test' if p.endswith('.zip') else extracted))
-        for path in ['/', '/assets/anything.js','/api/schema',f'/api/batches/{bid}/download',f'/api/batches/{bid}/folios/parcel/pages/1']:
+        for path in ['/', '/assets/anything.js','/api/schema',f'/api/batches/{bid}/download',f'/api/batches/{bid}/folios/parcel/pages/1','/api/sources/parcel/history']:
             assert client.get(path).status_code==401, path
         client.auth=('test','test-password-long-enough')
         assert client.get('/').status_code==200
@@ -82,12 +84,24 @@ def main():
         assert client.get(url+'/csv?version=reviewed').status_code==409
         assert client.post(url+'/review',json={'revision':2,'action_id':uuid.uuid4().hex,'action':{'kind':'add','entry_type':'Other','regions':[{'page':1,'box':[10,10,100,100]}]}}).status_code==200
         assert len(store.call('audit',batch_id=bid,source_id='parcel')[0]['before']['entries'])==1
+        history=client.get('/api/sources/parcel/history')
+        assert history.status_code==200
+        events=history.json()['events']
+        event_types=[event['type'] for event in events]
+        assert event_types[0]=='source_uploaded'
+        assert {'batch_queued','batch_status','processing_stage','folio_extraction_completed','review_action'} <= set(event_types)
+        identity_change=next(event for event in events if event['type']=='review_action' and event['details']['kind']=='metadata')
+        assert identity_change['details']['changes']==[{'field':'folio_number','before':'123','after':'456'}]
         cancelled=json.loads(json.dumps(entry));cancelled['status']='Y';validate_entry(cancelled,[{}]);assert not cancelled['attributes']
         lookup=json.loads(json.dumps(entry));lookup['attributes']['FT_EASEMENT_DOM_REG']=[{'FOLIO_ID':'123'}];validate_entry(lookup,[{}]);assert lookup['attributes']['FT_EASEMENT_DOM_REG'][0]['FOLIO_ID']==''
         assert client.get(f'/api/batches/{bid}/download').content[:2]==b'PK'
         manual = client.get(f'/api/batches/{bid}/download?version=current&format=manual')
         assert manual.status_code == 200 and 'spreadsheetml.sheet' in manual.headers['content-type']
         assert client.get(f'/api/batches/{bid}/download?version=reviewed&format=manual').status_code == 409
+        assert client.delete(f'/api/batches/{bid}').status_code==200
+        retained=client.get('/api/sources/parcel/history').json()['events']
+        assert any(event['type']=='batch_deleted' for event in retained)
+        assert sum(event['type']=='review_action' for event in retained)==2
         import cv2, numpy as np
         from folio_capture.vision import deletion_geometry
         image=np.full((200,400,3),255,dtype=np.uint8)

@@ -80,6 +80,10 @@ def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, re
     async def sources():
         return [{k: source.get(k) for k in ["id", "filename", "folio_name", "kind", "hash", "page_count", "uploaded_at", "numbering_gaps"]} for source in await call("sources")]
 
+    @app.get("/api/sources/{source_id}/history")
+    async def source_history(source_id: str):
+        return await call("source_history", id=source_id)
+
     @app.post("/api/sources/folio")
     async def upload_folio(folio_name: str = Form(...), files: list[UploadFile] = File(...)):
         if ingest_folio is None: raise HTTPException(503, "Image folio ingestion is unavailable")
@@ -121,8 +125,8 @@ def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, re
         return await call("batches")
 
     @app.post("/api/batches", status_code=202)
-    async def start(body: BatchRequest):
-        batch = await call("create_batch", source_ids=body.source_ids)
+    async def start(body: BatchRequest, request: Request):
+        batch = await call("create_batch", source_ids=body.source_ids, actor=request.state.reviewer)
         try:
             worker_id = await asyncio.to_thread(launch_batch, batch["id"], batch["attempt"])
             return await call("update_batch", id=batch["id"], changes={"worker_id": worker_id})
@@ -135,8 +139,8 @@ def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, re
         return await call("batch", id=batch_id)
 
     @app.post("/api/batches/{batch_id}/resume", status_code=202)
-    async def resume(batch_id: str):
-        batch = await call("resume_batch", id=batch_id)
+    async def resume(batch_id: str, request: Request):
+        batch = await call("resume_batch", id=batch_id, actor=request.state.reviewer)
         try:
             worker_id = await asyncio.to_thread(launch_batch, batch_id, batch["attempt"])
             return await call("update_batch", id=batch_id, changes={"worker_id": worker_id})
@@ -145,10 +149,12 @@ def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, re
             raise
 
     @app.post("/api/batches/{batch_id}/interrupt")
-    async def interrupt(batch_id: str):
+    async def interrupt(batch_id: str, request: Request):
         batch = await call("batch", id=batch_id)
         await asyncio.to_thread(cancel_batch, batch)
-        return await call("update_batch", id=batch_id, changes={"status": "interrupted", "attempt": batch["attempt"] + 1})
+        return await call("update_batch", id=batch_id,
+                          changes={"status": "interrupted", "attempt": batch["attempt"] + 1},
+                          actor=request.state.reviewer)
 
     @app.get("/api/batches/{batch_id}/folios")
     async def folios(batch_id: str):
@@ -270,8 +276,8 @@ def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, re
         return await asyncio.to_thread(push_to_qa, batch_id, batch, values)
 
     @app.delete("/api/batches/{batch_id}")
-    async def delete(batch_id: str):
-        batch = await call("delete_batch", id=batch_id)
+    async def delete(batch_id: str, request: Request):
+        batch = await call("delete_batch", id=batch_id, actor=request.state.reviewer)
         if delete_batch is not None:
             await asyncio.to_thread(delete_batch, batch_id, batch)
         return {"deleted": batch_id}

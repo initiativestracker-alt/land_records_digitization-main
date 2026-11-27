@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './style.css'
+import './history.css'
 import AnnotatedView, {type Annotation, type PageInfo} from './AnnotatedView'
 
 type Region = {page:number,box:number[]}
@@ -10,6 +11,8 @@ type Folio = {source_id:string,source_filename:string,folio_name?:string,revisio
 type Batch = {id:string,created:string,updated:string,status:string,source_ids:string[],sources?:Record<string,{filename:string}>,completed:string[],errors:Record<string,string>,progress:Record<string,string>,downloads_ready:boolean}
 type Source = {id:string,filename:string,folio_name?:string,kind?:string,page_count:number,uploaded_at?:string|null}
 type Summary = {source_id:string,source_filename:string,metadata:Record<string,string>,entries:number,reviewed:number,issues:number}
+type HistoryEvent = {id:string,time:string,type:string,actor:string,batch_id?:string|null,revision?:number,details:Record<string,any>}
+type SourceHistory = {source:Source,events:HistoryEvent[]}
 type Schema = {tables:Record<string,Record<string,{rule:string,source:string}>>,groups:Record<string,string[]>,types:string[],warnings:string[]}
 
 async function api<T>(path:string, options:RequestInit = {}):Promise<T> {
@@ -28,10 +31,59 @@ const uuid = ():string => { const b = new Uint8Array(16)
   b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128
   return [...b].map((x,i)=>(i===4||i===6||i===8||i===10?'-':'')+x.toString(16).padStart(2,'0')).join('') }
 
+type HistoryPageProps = {sources:Source[],selectedId:string,onSelect:(id:string)=>void,query:string,onQuery:(value:string)=>void,data:SourceHistory|null,loading:boolean,onRetry:()=>void}
+function HistoryPage({sources,selectedId,onSelect,query,onQuery,data,loading,onRetry}:HistoryPageProps) {
+  const filtered=sources.filter(source=>`${source.filename} ${source.folio_name||''} ${source.id}`.toLowerCase().includes(query.toLowerCase()))
+  const date=(value:string)=>value?uploadTime.format(new Date(value)):'Time unavailable'
+  const value=(item:unknown)=>item==null?'—':typeof item==='string'?item:JSON.stringify(item)
+  const title=(event:HistoryEvent)=>{
+    const details=event.details||{}
+    if(event.type==='source_uploaded')return 'Source uploaded'
+    if(event.type==='batch_queued')return 'Batch queued'
+    if(event.type==='batch_resumed')return `Batch resumed · attempt ${details.attempt||''}`
+    if(event.type==='batch_status')return `Batch ${String(details.status||'updated').replaceAll('_',' ')}`
+    if(event.type==='processing_stage')return details.stage||'Processing stage'
+    if(event.type==='folio_extraction_completed')return `Extraction saved · ${details.entry_count??0} entries`
+    if(event.type==='folio_extraction_failed')return `Extraction failed · ${details.error_type||'worker error'}`
+    if(event.type==='entry_reextract_started')return 'Entry re-extraction started'
+    if(event.type==='entry_reextract_completed')return details.extraction_error?`Entry re-extraction failed · ${details.extraction_error}`:'Entry re-extraction completed'
+    if(event.type==='entry_reextract_abandoned')return 'Entry re-extraction stopped · revision changed'
+    if(event.type==='batch_deleted')return 'Batch deleted'
+    if(event.type==='review_action')return details.summary||'Review change saved'
+    return event.type.replaceAll('_',' ')
+  }
+  return <div className="workspace history-page">
+    <div className="page-heading"><div><div className="eyebrow">SOURCE TRACEABILITY</div><h1>Document history</h1><p>Follow each PDF or image folio from upload through extraction, retries, and review changes.</p></div><span className="outline-tag">Append-only events</span></div>
+    <div className="history-layout">
+      <section className="history-index">
+        <div className="history-index-head"><div className="eyebrow">SOURCE REGISTER</div><strong>{sources.length} documents</strong><input aria-label="Search source documents" placeholder="Search filename or source ID" value={query} onChange={event=>onQuery(event.target.value)}/></div>
+        <div className="history-source-list">{filtered.map(source=><button key={source.id} className={`history-source${selectedId===source.id?' active':''}`} onClick={()=>onSelect(source.id)}><span className="history-source-kind">{source.kind==='image_folio'?'JPG':'PDF'}</span><span className="history-source-copy"><strong>{source.folio_name||source.filename}</strong><small>{source.filename} · {source.page_count} pages</small></span><span className="history-chevron">›</span></button>)}{!filtered.length&&<div className="empty">No source documents match that search.</div>}</div>
+      </section>
+      <section className="history-detail">
+        {!selectedId?<div className="history-empty"><span className="history-empty-mark">01</span><h2>Select a source document</h2><p>Its upload record and processing history will appear here.</p></div>:loading&&data?.source.id!==selectedId?<div className="history-empty"><span className="history-spinner"/><p>Loading source history…</p></div>:!data||data.source.id!==selectedId?<div className="history-empty"><h2>History unavailable</h2><p>Could not load this document’s events.</p><button className="button secondary" onClick={onRetry}>Try again</button></div>:<>
+          <div className="history-detail-head"><div><div className="eyebrow">{data.source.kind==='image_folio'?'IMAGE FOLIO':'PDF SOURCE'} · {data.source.page_count} PAGES</div><h2>{data.source.folio_name||data.source.filename}</h2><p>{data.source.filename}<span className="history-source-id">{data.source.id}</span></p></div><span className="history-count">{data.events.length}<small>events</small></span></div>
+          {data.events.length?<div className="history-timeline">{data.events.map(event=><article className={`history-event history-${event.type}`} key={event.id}>
+            <div className="history-event-rail"><span/></div><div className="history-event-body">
+              <div className="history-event-meta"><span className="history-event-type">{event.type.replaceAll('_',' ')}</span><time dateTime={event.time}>{date(event.time)}</time></div>
+              <h3>{title(event)}</h3>
+              <div className="history-event-context"><span>{event.actor||'system'}</span>{event.batch_id&&<span>Batch {event.batch_id.slice(0,8).toUpperCase()}</span>}{event.revision!=null&&<span>Revision {event.revision}</span>}</div>
+              {Array.isArray(event.details?.changes)&&event.details.changes.length>0&&<div className="history-changes">{event.details.changes.map((change:{field:string,before:unknown,after:unknown},index:number)=><div className="history-change" key={`${change.field}-${index}`}><strong>{change.field}</strong><span>{value(change.before)}</span><b>→</b><span>{value(change.after)}</span></div>)}</div>}
+              {Object.entries(event.details||{}).filter(([key,item])=>!['changes','summary','note','legacy','stage'].includes(key)&&item!==''&&item!=null).length>0&&<div className="history-event-facts">{Object.entries(event.details||{}).filter(([key,item])=>!['changes','summary','note','legacy','stage'].includes(key)&&item!==''&&item!=null).map(([key,item])=><span key={key}><strong>{key.replaceAll('_',' ')}</strong><code>{value(item)}</code></span>)}</div>}
+              {event.details?.note&&<p className="history-note">“{event.details.note}”</p>}
+              {event.details?.legacy&&<p className="history-legacy">Recovered from existing source records; detailed stage tracking was not yet enabled.</p>}
+            </div>
+          </article>)}</div>:<div className="history-empty"><h2>No process events yet</h2><p>The source is uploaded, but it has not been added to an extraction batch.</p></div>}
+        </>}
+      </section>
+    </div>
+  </div>
+}
+
 function App() {
   const [sources,setSources] = useState<Source[]>([]), [batches,setBatches] = useState<Batch[]>([]), [schema,setSchema] = useState<Schema|null>(null)
   const [selected,setSelected] = useState<Set<string>>(new Set()), [batch,setBatch] = useState<Batch|null>(null), [summaries,setSummaries] = useState<Summary[]>([])
   const [folio,setFolio] = useState<Folio|null>(null), [entryId,setEntryId] = useState(''), [draft,setDraft] = useState<Entry|null>(null), [metadata,setMetadata] = useState<Record<string,string>>({})
+  const [historyMode,setHistoryMode] = useState(false), [historySourceId,setHistorySourceId] = useState(''), [historyData,setHistoryData] = useState<SourceHistory|null>(null), [historyLoading,setHistoryLoading] = useState(false), [historyQuery,setHistoryQuery] = useState(''), [historyReload,setHistoryReload] = useState(0)
   const [page,setPage] = useState(1), [zoom,setZoom] = useState(100), [busy,setBusy] = useState(false), [error,setError] = useState(''), [notice,setNotice] = useState(''), [mergeIds,setMergeIds] = useState<Set<string>>(new Set())
   const [note,setNote] = useState(''), [showGaps,setShowGaps] = useState(false), [drawing,setDrawing] = useState(false), [drawStart,setDrawStart] = useState<number[]|null>(null), [drawBox,setDrawBox] = useState<number[]|null>(null)
   const [dirty,setDirty] = useState(false), [extracting,setExtracting] = useState(false)
@@ -44,10 +96,13 @@ function App() {
   useEffect(()=>{ refresh().then(b=>{ const id=new URLSearchParams(location.search).get('batch');if(id) loadBatch(id);else if(b.length) loadBatch(b[0].id) }).catch(e=>setError(e.message)) },[])
   useEffect(()=>{ if(!batch || !['queued','running'].includes(batch.status))return;let polling=false;const timer=setInterval(async()=>{if(polling)return;polling=true;try{await loadBatch(batch.id,false)}catch(e){setError((e as Error).message)}finally{polling=false}},2000);return()=>clearInterval(timer) },[batch?.id,batch?.status])
   useEffect(()=>{if(!extracting||!folio||!batch)return;const timer=setInterval(async()=>{try{const f=await api<Folio>(`/batches/${batch.id}/folios/${folio.source_id}`);if(f.revision!==folio.revision){setFolio(f);setExtracting(false);const e=f.entries.find(e=>e.id===entryId);if(e)setDraft(structuredClone(e));setNotice('New extraction is ready for review.')}}catch(e){setError((e as Error).message)}},2000);return()=>clearInterval(timer)},[extracting,folio?.revision])
+  useEffect(()=>{if(!historyMode||!historySourceId){setHistoryData(null);return}let cancelled=false;setHistoryData(null);setHistoryLoading(true);api<SourceHistory>(`/sources/${historySourceId}/history`).then(data=>{if(!cancelled)setHistoryData(data)}).catch(e=>{if(!cancelled)setError((e as Error).message)}).finally(()=>{if(!cancelled)setHistoryLoading(false)});return()=>{cancelled=true}},[historyMode,historySourceId,historyReload])
 
   async function loadBatch(id:string,reset=true) { const b=await api<Batch>(`/batches/${id}`);setBatch(b);setSummaries(await api<Summary[]>(`/batches/${id}/folios`));if(reset){setFolio(null);history.replaceState(null,'',`?batch=${id}`)}setBatches(old=>[b,...old.filter(x=>x.id!==id)]) }
   async function task(fn:()=>Promise<unknown>) {setBusy(true);setError('');setNotice('');try{await fn()}catch(e){setError((e as Error).message)}finally{setBusy(false)}}
-  async function removeBatch() {if(!batch)return;if(!confirm(`Delete batch ${batch.id.slice(0,8)}? This removes its results and its QA delivery folder.`))return;await api(`/batches/${batch.id}`,{method:'DELETE'});setFolio(null);setSummaries([]);const remaining=await refresh();if(remaining.length)await loadBatch(remaining[0].id);else{setBatch(null);setBatches([]);history.replaceState(null,'',location.pathname)}}
+  function showHistory(sourceId='') {if(dirty&&!confirm('Discard unsaved changes?'))return;setFolio(null);setDirty(false);setHistoryMode(true);if(sourceId)setHistorySourceId(sourceId);else if(!historySourceId)setHistorySourceId(sources[0]?.id||'')}
+  function showWorkspace() {if(dirty&&!confirm('Discard unsaved changes?'))return;setFolio(null);setDirty(false);setHistoryMode(false)}
+  async function removeBatch() {if(!batch)return;if(!confirm(`Delete batch ${batch.id.slice(0,8)}? This removes its results and QA delivery folder, but preserves its source history and audit trail.`))return;await api(`/batches/${batch.id}`,{method:'DELETE'});setFolio(null);setSummaries([]);const remaining=await refresh();if(remaining.length)await loadBatch(remaining[0].id);else{setBatch(null);setBatches([]);history.replaceState(null,'',location.pathname)}}
   async function openFolio(id:string) {if(!batch)return;if(dirty&&!confirm('Discard unsaved changes?'))return;const f=await api<Folio>(`/batches/${batch.id}/folios/${id}`);setFolio(f);setMetadata({...f.metadata});setNote('');setMergeIds(new Set());chooseEntry(f.entries[0],false);setShowGaps(false);setView('review')}
   function chooseEntry(entry:Entry,confirmDirty=true) {if(confirmDirty&&dirty&&!confirm('Discard unsaved changes?'))return;setEntryId(entry.id);setDraft(structuredClone(entry));setPage(entry.regions[0]?.page||1);setDirty(false);setNote(entry.review_status==='reviewed'?'Previously reviewed':'');setDrawing(false);setSelectedField(null)}
   async function review(action:Record<string,unknown>) {if(!folio||!batch)return;const f=await post<Folio>(`/batches/${batch.id}/folios/${folio.source_id}/review`,{revision:folio.revision,action_id:uuid(),action});setFolio(f);setMetadata({...f.metadata});const e=f.entries.find(e=>e.id===entryId)||f.entries[0];if(e)chooseEntry(e,false);setSummaries(await api<Summary[]>(`/batches/${batch.id}/folios`));setNotice('Saved. Current CSV reflects this revision.');}
@@ -84,17 +139,16 @@ function App() {
   const locatedAnnotation = draft&&evidenceKey ? folio?.annotations?.find(a=>a.id===`${draft.id}:${evidenceKey}`) : undefined
   const locatedSources = locatedAnnotation?.sources.filter(s=>s.locator==='ocr')||[]
   const fieldEvidenceSources = locatedSources.length ? locatedSources : rawEvidenceSources
-
   return <div className="app-shell">
     <aside className="sidebar"><a className="brand" href="/"><span className="brand-mark">f.</span><span>folio<span className="brand-caption">LAND RECORD CAPTURE</span></span></a>
-      <div className="nav-label">WORKSPACE</div><button className={!folio?'nav-item selected':'nav-item'} onClick={()=>{if(!dirty||confirm('Discard unsaved changes?')){setFolio(null);setDirty(false)}}}><span>▦</span> Batch workspace</button>
-      <div className="nav-label">RECENT BATCHES</div>{batches.slice(0,8).map(b=>{const date=new Date(b.created).toLocaleDateString(undefined,{month:'short',day:'numeric'});const stems=b.source_ids.map(id=>sources.find(s=>s.id===id)?.filename?.replace(/\.[^.]+$/,'')).filter(Boolean) as string[];const label=stems.length===1?`${date} · folios (${stems[0]})`:`${date} · ${b.source_ids.length} folios`;const same=batches.filter(x=>{const d=new Date(x.created).toLocaleDateString(undefined,{month:'short',day:'numeric'});const s=x.source_ids.map(id=>sources.find(s=>s.id===id)?.filename?.replace(/\.[^.]+$/,'')).filter(Boolean);return (s.length===1?`${d} · folios (${s[0]})`:`${d} · ${x.source_ids.length} folios`)===label;});const display=same.length>1?`${label}_${same.filter(x=>new Date(x.created)<new Date(b.created)).length+1}`:label;return <button key={b.id} className={`batch-nav ${batch?.id===b.id?'selected':''}`} onClick={()=>task(()=>loadBatch(b.id))}><span>{display}</span><small>{b.status.replaceAll('_',' ')}</small></button>})}
+      <div className="nav-label">WORKSPACE</div><button className={!folio&&!historyMode?'nav-item selected':'nav-item'} onClick={showWorkspace}><span>▦</span> Batch workspace</button><button className={historyMode?'nav-item selected':'nav-item'} onClick={()=>showHistory()}><span>◷</span> Audit history</button>
+<div className="nav-label">RECENT BATCHES</div>{batches.slice(0,8).map(b=>{const date=new Date(b.created).toLocaleDateString(undefined,{month:'short',day:'numeric'});const stems=b.source_ids.map(id=>sources.find(s=>s.id===id)?.filename?.replace(/\.[^.]+$/,'')).filter(Boolean) as string[];const label=stems.length===1?`${date} · folios (${stems[0]})`:`${date} · ${b.source_ids.length} folios`;const same=batches.filter(x=>{const d=new Date(x.created).toLocaleDateString(undefined,{month:'short',day:'numeric'});const s=x.source_ids.map(id=>sources.find(s=>s.id===id)?.filename?.replace(/\.[^.]+$/,'')).filter(Boolean);return (s.length===1?`${d} · folios (${s[0]})`:`${d} · ${s.length} folios`)===label;});const display=same.length>1?`${label}_${same.filter(x=>new Date(x.created)<new Date(b.created)).length+1}`:label;return <button key={b.id} className={`batch-nav ${batch?.id===b.id?'selected':''}`} onClick={()=>task(async()=>{setHistoryMode(false);await loadBatch(b.id)})}><span>{display}</span><small>{b.status.replaceAll('_',' ')}</small></button>})}
       <div className="sidebar-foot"><span className="live-dot"/>Protected workspace<small>Human review · source evidence</small></div>
     </aside>
     <main><header className="topbar"><span>Northern Ireland / Land Registry</span><span className="user-pill">Shared reviewer</span></header>
       {error&&<div className="alert error" role="alert">{error}<button aria-label="Dismiss error" onClick={()=>setError('')}>×</button></div>}
       {notice&&<div className="alert success" role="status">{notice}<button aria-label="Dismiss notice" onClick={()=>setNotice('')}>×</button></div>}
-      {!folio?<div className="workspace">
+      {!folio?(historyMode?<HistoryPage sources={sources} selectedId={historySourceId} onSelect={setHistorySourceId} query={historyQuery} onQuery={setHistoryQuery} data={historyData} loading={historyLoading} onRetry={()=>setHistoryReload(value=>value+1)}/>:<div className="workspace">
         <div className="page-heading"><div><div className="eyebrow">DOCUMENT AUTOMATION</div><h1>From records to structured data.</h1><p>Extract a batch, download the results, then review the entries that need attention.</p></div><span className="outline-tag">Schema v7.11</span></div>
         <section className="card source-card"><div className="section-heading"><div><h2>Source folios</h2><p>{sources.length} documents available · original scans preserved</p></div><div className="row-actions"><label className="button secondary upload">＋ Select folio folder<input aria-label="Select folio folder" type="file" multiple {...{webkitdirectory:''}} disabled={busy} onChange={event=>{selectFolder(Array.from(event.target.files||[]));event.target.value=''}}/></label><label className="button secondary upload">{busy?'Working…':'＋ Upload PDFs'}<input type="file" multiple accept="application/pdf,.pdf" disabled={busy} onChange={event=>{const files=event.target.files;if(!files)return;task(async()=>{const form=new FormData();Array.from(files).forEach(file=>form.append('files',file));await api('/sources',{method:'POST',body:form});await refresh();setNotice('PDFs uploaded. Select them to start extraction.');});event.target.value=''}}/></label></div></div>
           {folders.length>0&&<div className="folder-preview"><strong>{folders.length} folios · {folders.reduce((n,f)=>n+f.files.length,0)} JPEG pages</strong>{folders.map(f=><p key={f.path}><span>{f.path}</span><span>{f.files.length} pages · {(f.files.reduce((n,p)=>n+p.size,0)/1024/1024).toFixed(1)} MB</span></p>)}<div className="row-actions"><button className="button primary" disabled={busy} onClick={()=>task(importFolders)}>Import image folios</button><button className="text-button" disabled={busy} onClick={()=>setFolders([])}>Cancel</button></div></div>}
@@ -133,8 +187,8 @@ function App() {
           {summaries.length>0&&<div className="table-scroll"><table><thead><tr><th>Folio / source</th><th>Entries</th><th>Review</th><th>Actions</th></tr></thead><tbody>{summaries.map(f=><tr key={f.source_id}><td><strong>{f.metadata.folio_number||'Identity to confirm'}</strong><small>{f.metadata.county||'County unknown'} · {f.source_filename}</small></td><td>{f.entries}</td><td><span className="status-pill">{f.reviewed}/{f.entries} reviewed</span>{f.issues>0&&<small>{f.issues} structural checks</small>}</td><td><div className="row-actions">{batch.downloads_ready&&<a href={`/api/batches/${batch.id}/folios/${f.source_id}/csv?version=extracted`}>CSV ↓</a>}<button className="text-button" disabled={!batch.downloads_ready||busy} onClick={()=>task(()=>openFolio(f.source_id))}>Review →</button></div></td></tr>)}</tbody></table></div>}
           <div className="card-footer"><span>Extracted and reviewed versions remain separate.</span><div className="row-actions">{['complete_with_errors','interrupted'].includes(batch.status)&&<button className="button secondary" disabled={busy} onClick={()=>task(async()=>{await post(`/batches/${batch.id}/resume`);await loadBatch(batch.id)})}>Resume unfinished folios</button>}{['queued','running'].includes(batch.status)&&<button className="text-button" disabled={busy} onClick={()=>task(async()=>{await post(`/batches/${batch.id}/interrupt`);await loadBatch(batch.id)})}>Interrupt batch</button>}<button className="text-button danger" disabled={busy||['queued','running'].includes(batch.status)} onClick={()=>task(removeBatch)}>Delete batch</button></div></div>
         </section>}
-      </div>:<div className="review-workspace">
-        <div className="review-heading"><div><button className="text-button" onClick={()=>{if(!dirty||confirm('Discard unsaved changes?')){setFolio(null);setDirty(false)}}}>← Batch results</button><h1>Folio {folio.metadata.folio_number||'identity unresolved'} <span>{folio.metadata.county}</span></h1><p>{folio.source_filename} · {folio.entries.length} entries · revision {folio.revision}</p></div><div className="row-actions"><a className="button secondary" href={`${currentFolioDownload}?version=extracted`}>Extracted CSV ↓</a><a className="button secondary" href={`${currentFolioCoordinates}?version=current`}>Coordinates ↓</a><a className="button primary" href={`${currentFolioDownload}?version=current`}>Current CSV ↓</a></div></div>
+      </div>):<div className="review-workspace">
+        <div className="review-heading"><div><button className="text-button" onClick={()=>{if(!dirty||confirm('Discard unsaved changes?')){setFolio(null);setDirty(false);setHistoryMode(false)}}}>← Batch results</button><h1>Folio {folio.metadata.folio_number||'identity unresolved'} <span>{folio.metadata.county}</span></h1><p>{folio.source_filename} · {folio.entries.length} entries · revision {folio.revision}</p></div><div className="row-actions"><button className="button secondary" onClick={()=>showHistory(folio.source_id)}>Audit history</button><a className="button secondary" href={`${currentFolioDownload}?version=extracted`}>Extracted CSV ↓</a><a className="button secondary" href={`${currentFolioCoordinates}?version=current`}>Coordinates ↓</a><a className="button primary" href={`${currentFolioDownload}?version=current`}>Current CSV ↓</a></div></div>
         <div className="view-tabs" role="tablist" aria-label="Folio view"><button role="tab" aria-selected={view==='review'} onClick={()=>setView('review')}>Review</button><button role="tab" aria-selected={view==='annotated'} disabled={dirty} title={dirty?'Save changes before opening the annotated view':undefined} onClick={()=>setView('annotated')}>Annotated view</button></div>
         {view==='annotated'?<AnnotatedView folio={folio} batchId={batch!.id}/>:<>
         <details className="identity-panel"><summary>Folio identity {folio.metadata_reviewed?'· confirmed':'· confirm before approval'}</summary><div className="metadata-grid">{Object.entries(metadata).map(([key,value])=><label key={key}>{label(key)}<input value={value} onChange={e=>setMetadata({...metadata,[key]:e.target.value})}/></label>)}</div><button className="button secondary" disabled={busy} onClick={()=>task(()=>review({kind:'metadata',values:metadata}))}>Save & confirm identity</button></details>
