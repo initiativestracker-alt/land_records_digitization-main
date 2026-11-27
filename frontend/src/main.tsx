@@ -21,6 +21,11 @@ const label = (text:string) => text.replaceAll('_',' ').replaceAll('FT ','').rep
 const percent = (value:number|null|undefined) => value == null ? 'Unavailable' : `${Math.round(value*100)}%`
 const uploadTime = new Intl.DateTimeFormat('en-IN', {timeZone:'Asia/Kolkata',day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:true})
 const statusNames:Record<string,string> = {'':'Active',Y:'Struck through',C:'Cancelled',U:'Uncertain',B:'Blank page',F:'Cover sheet'}
+// crypto.randomUUID needs a secure context (HTTPS or localhost); a plain-HTTP IP origin lacks it.
+const uuid = ():string => { const b = new Uint8Array(16)
+  if (crypto.getRandomValues) crypto.getRandomValues(b); else for (let i=0;i<16;i++) b[i] = Math.random()*256
+  b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128
+  return [...b].map((x,i)=>(i===4||i===6||i===8||i===10?'-':'')+x.toString(16).padStart(2,'0')).join('') }
 
 function App() {
   const [sources,setSources] = useState<Source[]>([]), [batches,setBatches] = useState<Batch[]>([]), [schema,setSchema] = useState<Schema|null>(null)
@@ -43,7 +48,7 @@ function App() {
   async function task(fn:()=>Promise<unknown>) {setBusy(true);setError('');setNotice('');try{await fn()}catch(e){setError((e as Error).message)}finally{setBusy(false)}}
   async function openFolio(id:string) {if(!batch)return;if(dirty&&!confirm('Discard unsaved changes?'))return;const f=await api<Folio>(`/batches/${batch.id}/folios/${id}`);setFolio(f);setMetadata({...f.metadata});setNote('');setMergeIds(new Set());chooseEntry(f.entries[0],false);setShowGaps(false);setView('review')}
   function chooseEntry(entry:Entry,confirmDirty=true) {if(confirmDirty&&dirty&&!confirm('Discard unsaved changes?'))return;setEntryId(entry.id);setDraft(structuredClone(entry));setPage(entry.regions[0]?.page||1);setDirty(false);setNote(entry.review_status==='reviewed'?'Previously reviewed':'');setDrawing(false);setSelectedField(null)}
-  async function review(action:Record<string,unknown>) {if(!folio||!batch)return;const f=await post<Folio>(`/batches/${batch.id}/folios/${folio.source_id}/review`,{revision:folio.revision,action_id:crypto.randomUUID(),action});setFolio(f);setMetadata({...f.metadata});const e=f.entries.find(e=>e.id===entryId)||f.entries[0];if(e)chooseEntry(e,false);setSummaries(await api<Summary[]>(`/batches/${batch.id}/folios`));setNotice('Saved. Current CSV reflects this revision.');}
+  async function review(action:Record<string,unknown>) {if(!folio||!batch)return;const f=await post<Folio>(`/batches/${batch.id}/folios/${folio.source_id}/review`,{revision:folio.revision,action_id:uuid(),action});setFolio(f);setMetadata({...f.metadata});const e=f.entries.find(e=>e.id===entryId)||f.entries[0];if(e)chooseEntry(e,false);setSummaries(await api<Summary[]>(`/batches/${batch.id}/folios`));setNotice('Saved. Current CSV reflects this revision.');}
   async function saveDraft() {if(!draft)return;await review({kind:'edit',entry_id:draft.id,status:draft.status,entry_type:draft.entry_type,regions:draft.regions,attributes:draft.attributes,note});}
   function field(table:string,index:number,name:string,value:string) {if(!draft)return;const updated=structuredClone(draft);updated.attributes[table][index][name]=value;setDraft(updated);setDirty(true)}
   function regionValue(index:number,axis:number,value:number) {if(!draft)return;const updated=structuredClone(draft);updated.regions[index].box[axis]=value*10;setDraft(updated);setDirty(true)}
