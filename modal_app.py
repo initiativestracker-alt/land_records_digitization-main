@@ -35,9 +35,13 @@ web_image = cpu
 if (ROOT / "frontend/dist").exists():
     web_image = cpu.add_local_dir(str(ROOT / "frontend/dist"), "/app/frontend")
 
-gpu_image = (modal.Image.from_registry("paddlepaddle/paddle:3.2.1-gpu-cuda12.6-cudnn9.5")
+gpu_image = (modal.Image.debian_slim(python_version="3.12")
              .apt_install("libgl1", "libglib2.0-0", "libgomp1")
              .pip_install("paddleocr[doc-parser]==3.3.2", "pillow", "numpy<3")
+             .pip_install("paddlepaddle-gpu==3.2.1",
+                          index_url="https://www.paddlepaddle.org.cn/packages/stable/cu126/",
+                          extra_index_url="https://pypi.org/simple/")
+             .run_commands("pip uninstall -y paddlepaddle")
              .env({"PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK": "True"}))
 
 
