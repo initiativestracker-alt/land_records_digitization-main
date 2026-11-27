@@ -24,7 +24,13 @@ STATUSES = ["", "Y", "C", "U", "B", "F"]
 def schema_path():
     if os.getenv("SCHEMA_PATH"):
         return Path(os.environ["SCHEMA_PATH"])
-    files = list(Path(__file__).resolve().parent.parent.glob("*.xlsx"))
+    root = Path(__file__).resolve().parent.parent
+    schema_files = [path for path in root.glob("*Schema*.xlsx")
+                    if not path.name.startswith("~$")]
+    if len(schema_files) == 1:
+        return schema_files[0]
+    files = [path for path in root.glob("*.xlsx")
+             if not path.name.startswith("~$")]
     if len(files) != 1:
         raise ValueError("Set SCHEMA_PATH to the supplied attribute workbook")
     return files[0]
