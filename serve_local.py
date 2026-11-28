@@ -370,6 +370,58 @@ def delete_batch_files(batch_id, batch):
         shutil.rmtree(qa_delivery_root() / f"Batch_{batch_id[:8]}", ignore_errors=True)
 
 
+def delete_source_files(result):
+    """Remove a source's stored pages and every dependent result or QA copy."""
+    source_id = result["source"]["id"]
+    source_root = (SOURCES / source_id).resolve()
+    if source_root.parent == SOURCES.resolve():
+        shutil.rmtree(source_root, ignore_errors=True)
+
+    warnings = []
+    for batch in result["deleted_batches"]:
+        delete_batch_files(batch["id"], batch)
+
+    for batch in result["updated_batches"]:
+        batch_id = batch["id"]
+        shutil.rmtree(RESULTS / batch_id / source_id, ignore_errors=True)
+        if batch.get("downloads_ready"):
+            try:
+                batch_root = RESULTS / batch_id
+                batch_root.mkdir(parents=True, exist_ok=True)
+                extracted = store.call("folios", batch_id=batch_id, version="extracted")
+                manifest = {"batch_id": batch_id, "version": "extracted",
+                            "completed": batch.get("completed", []),
+                            "errors": batch.get("errors", {}),
+                            "schema_hash": batch.get("schema_hash", ""),
+                            "source_ids": batch.get("source_ids", []),
+                            "review_required": True}
+                atomic_write(batch_root / "extracted.zip", batch_zip(extracted, manifest))
+                atomic_write(batch_root / "manifest.json",
+                             json.dumps(manifest, indent=2).encode())
+            except Exception as error:
+                warnings.append(f"Could not refresh extracted exports for batch {batch_id}: {error}")
+
+        qa_root = qa_delivery_root()
+        qa_name = batch.get("qa_batch_name")
+        if not qa_name:
+            legacy_name = f"Batch_{batch_id[:8]}"
+            if (qa_root / legacy_name).exists():
+                qa_name = legacy_name
+        had_qa_delivery = bool(qa_name and (qa_root / qa_name).exists())
+        if had_qa_delivery:
+            shutil.rmtree(qa_root / qa_name, ignore_errors=True)
+            try:
+                store.call("update_batch", id=batch_id, changes={"qa_batch_name": None})
+                remaining = store.call("folios", batch_id=batch_id, version="current")
+                if remaining:
+                    current = store.call("batch", id=batch_id)
+                    push_to_qa(batch_id, current, remaining)
+            except Exception as error:
+                warnings.append(f"Could not rebuild QA delivery for batch {batch_id}: {error}")
+
+    return warnings
+
+
 def ingest_pdf(filename, content, preferred_id=None):
     from pdf_to_folio import convert_pdf
     digest = hashlib.sha256(content).hexdigest()
@@ -461,6 +513,7 @@ def build():
         ingest_folio=ingest_folio,
         push_to_qa=push_to_qa,
         delete_batch=delete_batch_files,
+        delete_source=delete_source_files,
     )
 
 

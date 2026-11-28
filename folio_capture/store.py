@@ -249,6 +249,46 @@ class Store:
             db.execute("DELETE FROM folios WHERE batch_id=?", (args["id"],))
             db.execute("DELETE FROM batches WHERE id=?", (args["id"],))
             return batch
+        if operation == "delete_source":
+            source_id = args["id"]
+            source = load("sources", "id", source_id)
+            batches = [json.loads(row[0]) for row in db.execute("SELECT payload FROM batches")
+                       if source_id in json.loads(row[0]).get("source_ids", [])]
+            if any(batch.get("status") in {"queued", "running"} for batch in batches):
+                raise Conflict("Interrupt every active batch using this source before deleting it")
+
+            deleted_batches, updated_batches = [], []
+            for batch in batches:
+                remaining = [item for item in batch.get("source_ids", []) if item != source_id]
+                db.execute("DELETE FROM folios WHERE batch_id=? AND source_id=?",
+                           (batch["id"], source_id))
+                if not remaining:
+                    db.execute("DELETE FROM folios WHERE batch_id=?", (batch["id"],))
+                    db.execute("DELETE FROM batches WHERE id=?", (batch["id"],))
+                    deleted_batches.append(batch)
+                    continue
+
+                batch["source_ids"] = remaining
+                batch["sources"] = {key: value for key, value in batch.get("sources", {}).items()
+                                    if key in remaining}
+                batch["completed"] = [key for key in batch.get("completed", []) if key in remaining]
+                batch["errors"] = {key: value for key, value in batch.get("errors", {}).items()
+                                   if key in remaining}
+                batch["progress"] = {key: value for key, value in batch.get("progress", {}).items()
+                                     if key in remaining}
+                batch["updated"] = now()
+                settled = set(batch["completed"]) | set(batch["errors"])
+                if set(remaining) <= settled:
+                    batch["status"] = "complete_with_errors" if batch["errors"] else "complete"
+                    batch["downloads_ready"] = True
+                save_batch(batch)
+                updated_batches.append(batch)
+
+            db.execute("DELETE FROM audit WHERE source_id=?", (source_id,))
+            db.execute("DELETE FROM history_events WHERE source_id=?", (source_id,))
+            db.execute("DELETE FROM sources WHERE id=?", (source_id,))
+            return {"source": source, "deleted_batches": deleted_batches,
+                    "updated_batches": updated_batches}
         if operation == "put_folio":
             folio = args["folio"]
             batch = load("batches", "id", folio["batch_id"])

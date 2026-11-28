@@ -121,6 +121,45 @@ def coordinates_csv_bytes(folios):
     return b"\xef\xbb\xbf" + stream.getvalue().encode("utf-8")
 
 
+def entry_regions_csv_bytes(folios):
+    """Entry boundary geometry for QA, kept separate from field evidence boxes."""
+    columns = ["source_filename", "folio_name", "page", "source_page_number",
+               "entry_id", "entry_type", "entry_number", "region_index",
+               "x0_pt", "y0_pt", "x1_pt", "y1_pt"]
+    stream = io.StringIO(newline="")
+    writer = csv.DictWriter(stream, fieldnames=columns)
+    writer.writeheader()
+    for folio in sorted(folios, key=lambda f: f["source_id"]):
+        pages = folio["pages"]
+        for original in sorted(folio["entries"], key=lambda e: (
+                min((r["page"] for r in e["regions"]), default=0),
+                min((r["box"][1] for r in e["regions"]), default=0))):
+            entry = complete_capture(deepcopy(original), folio["source_id"], entry_image_names(folio, original))
+            for index, region in enumerate(entry.get("regions", [])):
+                page = region.get("page")
+                if not isinstance(page, int) or not 1 <= page <= len(pages):
+                    continue
+                tesseract = pages[page - 1].get("tesseract", {})
+                width, height = tesseract.get("width"), tesseract.get("height")
+                box = region.get("box")
+                if not width or not height or not box or len(box) != 4:
+                    continue
+                row = {
+                    "source_filename": folio["source_filename"],
+                    "folio_name": folio.get("folio_name", ""),
+                    "page": page,
+                    "source_page_number": pages[page - 1].get("source_page_number", page),
+                    "entry_id": entry["id"],
+                    "entry_type": entry["entry_type"],
+                    "entry_number": entry.get("page_entry_number", ""),
+                    "region_index": index,
+                }
+                (row["x0_pt"], row["y0_pt"], row["x1_pt"], row["y1_pt"]
+                 ) = box_points(box, width, height)
+                writer.writerow(row)
+    return b"\xef\xbb\xbf" + stream.getvalue().encode("utf-8")
+
+
 def atomic_write(path, content):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -161,6 +200,8 @@ def qa_batch_zip(folios, manifest, read_page):
         for folio in folios:
             archive.writestr(f"{folio['source_id']}.csv", csv_bytes(folio))
             archive.writestr(f"{folio['source_id']}-coordinates.csv", coordinates_csv_bytes([folio]))
+            archive.writestr(f"{folio['source_id']}-entry-regions.csv",
+                             entry_regions_csv_bytes([folio]))
             base = qa_base(folio["source_id"])
             for page in range(1, len(folio["pages"]) + 1):
                 archive.writestr(f"{base}_p{page}.png", read_page(folio["directory"], page))

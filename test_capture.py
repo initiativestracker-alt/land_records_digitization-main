@@ -82,10 +82,57 @@ def check_model_call_audit():
     assert events[3]["details"]["input_tokens"] == 3
 
 
+def check_source_deletion():
+    os.environ.update(APP_USERNAME='test', APP_PASSWORD='test-password-long-enough')
+    with tempfile.TemporaryDirectory() as root:
+        store = Store(Path(root) / 'state.db')
+        for source_id in ('one', 'two'):
+            store.call('put_source', source={
+                'id': source_id, 'filename': f'{source_id}.pdf', 'hash': source_id, 'page_count': 1})
+        shared = store.call('create_batch', source_ids=['one', 'two'], actor='test')
+        cleanup_results, deleted_batches = [], []
+        client = TestClient(create_app(
+            store.call, lambda *args: 'worker', lambda *args: None, lambda *args: 'task',
+            lambda *args: None, lambda path: b'',
+            delete_batch=lambda batch_id, batch: deleted_batches.append((batch_id, batch)),
+            delete_source=lambda result: cleanup_results.append(result) or []))
+        client.auth = ('test', 'test-password-long-enough')
+        assert client.delete('/api/sources/one').status_code == 409
+
+        store.call('update_batch', id=shared['id'], changes={'status': 'complete'})
+        for source_id in ('one', 'two'):
+            store.call('put_folio', attempt=shared['attempt'], folio={
+                'batch_id': shared['id'], 'source_id': source_id, 'revision': 1, 'entries': []})
+        single = store.call('create_batch', source_ids=['one'], actor='test')
+        store.call('update_batch', id=single['id'], changes={'status': 'complete'})
+        store.call('put_folio', attempt=single['attempt'], folio={
+            'batch_id': single['id'], 'source_id': 'one', 'revision': 1, 'entries': []})
+
+        response = client.delete('/api/sources/one')
+        assert response.status_code == 200, response.text
+        assert response.json()['deleted_batches'] == 1
+        assert response.json()['updated_batches'] == 1
+        assert len(cleanup_results) == 1
+        assert [source['id'] for source in store.call('sources')] == ['two']
+        assert [batch['id'] for batch in store.call('batches')] == [shared['id']]
+        retained = store.call('batch', id=shared['id'])
+        assert retained['source_ids'] == ['two']
+        assert [folio['source_id'] for folio in store.call(
+            'folios', batch_id=shared['id'], version='current')] == ['two']
+        assert client.get('/api/sources/one/history').status_code == 404
+
+        response = client.delete(f"/api/batches/{shared['id']}")
+        assert response.status_code == 200, response.text
+        assert deleted_batches[0][0] == shared['id']
+        assert any(event['type'] == 'batch_deleted'
+                   for event in store.call('source_history', id='two')['events'])
+
+
 def main():
     check()
     check_orientation()
     check_model_call_audit()
+    check_source_deletion()
     wrong_box = {'box': [170, 475, 182, 520], 'quote': '1978'}
     page_ocr = {'tesseract': {'words': [{'text': '1978', 'box': [280, 250, 330, 265]}]}}
     assert locate(wrong_box, '1978', page_ocr) == [

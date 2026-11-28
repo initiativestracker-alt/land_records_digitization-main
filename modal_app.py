@@ -250,13 +250,86 @@ def web():
                     "revisions": {f["source_id"]: f["revision"] for f in folios}}
         atomic_write(target / "delivery.zip", qa_batch_zip(folios, manifest, read_page))
         qa_delivery.commit()
+        state.call.remote("update_batch", id=batch_id, changes={"qa_batch_name": batch_name})
         return {"batch": batch_name, "folder": f"/qa/{batch_name}", "zip": "delivery.zip", "folios": len(folios)}
+    def remove_batch_artifacts(batch_id, batch):
+        import shutil
+        shutil.rmtree(Path("/artifacts/results") / batch_id, ignore_errors=True)
+        batch_name = batch.get("qa_batch_name") or f"Batch_{batch_id[:8]}"
+        if Path(batch_name).name != batch_name:
+            raise ValueError("Invalid QA batch folder")
+        shutil.rmtree(Path("/qa") / batch_name, ignore_errors=True)
+    def delete_batch_files(batch_id, batch):
+        artifacts.reload()
+        qa_delivery.reload()
+        remove_batch_artifacts(batch_id, batch)
+        artifacts.commit()
+        qa_delivery.commit()
+    def delete_source_files(result):
+        import shutil
+        from folio_capture.export import atomic_write, batch_zip
+
+        artifacts.reload()
+        qa_delivery.reload()
+        warnings = []
+        source_id = result["source"]["id"]
+        source_root = (Path("/artifacts/sources") / source_id).resolve()
+        if source_root.parent == Path("/artifacts/sources").resolve():
+            shutil.rmtree(source_root, ignore_errors=True)
+
+        for batch in result["deleted_batches"]:
+            try:
+                remove_batch_artifacts(batch["id"], batch)
+            except Exception:
+                warnings.append(f"Could not remove artifacts for batch {batch['id']}.")
+
+        for batch in result["updated_batches"]:
+            batch_id = batch["id"]
+            shutil.rmtree(Path("/artifacts/results") / batch_id / source_id, ignore_errors=True)
+            if batch.get("downloads_ready"):
+                try:
+                    batch_root = Path("/artifacts/results") / batch_id
+                    batch_root.mkdir(parents=True, exist_ok=True)
+                    extracted = state.call.remote("folios", batch_id=batch_id, version="extracted")
+                    manifest = {"batch_id": batch_id, "version": "extracted",
+                                "completed": batch.get("completed", []),
+                                "errors": batch.get("errors", {}),
+                                "schema_hash": batch.get("schema_hash", ""),
+                                "source_ids": batch.get("source_ids", []),
+                                "review_required": True}
+                    atomic_write(batch_root / "extracted.zip", batch_zip(extracted, manifest))
+                    atomic_write(batch_root / "manifest.json",
+                                 json.dumps(manifest, indent=2).encode())
+                except Exception:
+                    warnings.append(f"Could not refresh exports for batch {batch_id}.")
+
+            batch_name = batch.get("qa_batch_name") or f"Batch_{batch_id[:8]}"
+            if Path(batch_name).name != batch_name:
+                warnings.append(f"Could not update QA delivery for batch {batch_id}.")
+                continue
+            target = Path("/qa") / batch_name
+            if not target.exists():
+                continue
+            try:
+                shutil.rmtree(target)
+                state.call.remote("update_batch", id=batch_id, changes={"qa_batch_name": None})
+                remaining = state.call.remote("folios", batch_id=batch_id, version="current")
+                if remaining:
+                    current = state.call.remote("batch", id=batch_id)
+                    push_to_qa(batch_id, current, remaining)
+            except Exception:
+                warnings.append(f"Could not rebuild QA delivery for batch {batch_id}.")
+
+        artifacts.commit()
+        qa_delivery.commit()
+        return warnings
     def cancel(batch):
         if batch.get("worker_id"):
             modal.FunctionCall.from_id(batch["worker_id"]).cancel()
     return create_app(state.call.remote, lambda bid, attempt: run_batch.spawn(bid, attempt).object_id,
         ingest.remote, lambda b,s,e,r: extract_again.spawn(b,s,e,r).object_id, cancel, read,
-        frontend="/app/frontend", ingest_folio=ingest_folio.remote, push_to_qa=push_to_qa)
+        frontend="/app/frontend", ingest_folio=ingest_folio.remote, push_to_qa=push_to_qa,
+        delete_batch=delete_batch_files, delete_source=delete_source_files)
 
 
 @app.local_entrypoint()

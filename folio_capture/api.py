@@ -4,6 +4,7 @@ import asyncio
 import base64
 from functools import partial
 import json
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -21,6 +22,8 @@ from .schema import capture_schema
 from .store import Conflict
 from .annotations import annotated_attributes
 
+logger = logging.getLogger(__name__)
+
 
 class BatchRequest(BaseModel):
     source_ids: list[str] = Field(min_length=1, max_length=500)
@@ -32,7 +35,7 @@ class ReviewRequest(BaseModel):
     action: dict
 
 
-def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, read_artifact, frontend=None, ingest_folio=None, push_to_qa=None, delete_batch=None):
+def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, read_artifact, frontend=None, ingest_folio=None, push_to_qa=None, delete_batch=None, delete_source=None):
     username, password = os.environ.get("APP_USERNAME"), os.environ.get("APP_PASSWORD")
     if not username or not password or len(password) < 16:
         raise RuntimeError("APP_USERNAME and a strong APP_PASSWORD must be configured")
@@ -119,6 +122,19 @@ def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, re
             except ValueError as error:
                 raise HTTPException(422, str(error)) from error
         return results
+
+    @app.delete("/api/sources/{source_id}")
+    async def delete_uploaded_source(source_id: str, request: Request):
+        if delete_source is None:
+            raise HTTPException(503, "Source deletion is not configured")
+        result = await call("delete_source", id=source_id, actor=request.state.reviewer)
+        try:
+            warnings = await asyncio.to_thread(delete_source, result) or []
+        except Exception:
+            logger.exception("Source %s was deleted from state but artifact cleanup failed", source_id)
+            warnings = ["Source records were deleted, but some stored files may remain. Contact an administrator."]
+        return {"deleted": source_id, "deleted_batches": len(result["deleted_batches"]),
+                "updated_batches": len(result["updated_batches"]), "warnings": warnings}
 
     @app.get("/api/batches")
     async def batches():
@@ -278,9 +294,14 @@ def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, re
     @app.delete("/api/batches/{batch_id}")
     async def delete(batch_id: str, request: Request):
         batch = await call("delete_batch", id=batch_id, actor=request.state.reviewer)
+        warnings = []
         if delete_batch is not None:
-            await asyncio.to_thread(delete_batch, batch_id, batch)
-        return {"deleted": batch_id}
+            try:
+                await asyncio.to_thread(delete_batch, batch_id, batch)
+            except Exception:
+                logger.exception("Batch %s was deleted from state but artifact cleanup failed", batch_id)
+                warnings.append("Batch records were deleted, but some stored files may remain. Contact an administrator.")
+        return {"deleted": batch_id, "warnings": warnings}
 
     frontend = Path(frontend or Path(__file__).resolve().parent.parent / "frontend/dist")
     if (frontend / "assets").exists():
