@@ -40,7 +40,9 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 import uuid
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 
 from dotenv import load_dotenv
@@ -64,7 +66,7 @@ store = Store(STATE_PATH)
 cancellations = {}
 
 
-def gpu_ocr(images):
+def gpu_ocr(images, model_audit=None, model_context=None):
     """Run GPU PaddleOCR via the deployed Modal DocumentOCR function.
 
     Returns full word, layout and table evidence identical to the Modal
@@ -75,22 +77,70 @@ def gpu_ocr(images):
     pipeline still completes but loses the independent OCR cross-check.
     """
     timeout = int(os.getenv("MODAL_OCR_TIMEOUT", "120"))
+    context = dict(model_context or {})
+    started_at = datetime.now(timezone.utc).isoformat()
+    started_clock = time.monotonic()
+    call_id = uuid.uuid4().hex
+    call_group_id = uuid.uuid4().hex
+    call_details = {
+        **{key: context[key] for key in (
+            "lineage_id", "attempt", "operation", "phase", "page_numbers"
+        ) if context.get(key) is not None},
+        "call_id": call_id,
+        "call_group_id": call_group_id,
+        "parent_call_group_id": None,
+        "call_group_sequence": 1,
+        "request_attempt": 1,
+        "started_at": started_at,
+        "model": "modal:folio-digitization/DocumentOCR",
+        "page_count": len(images),
+    }
+
+    def emit(event_type, details, created):
+        if model_audit is None:
+            return
+        try:
+            model_audit(event_type, details, created)
+        except Exception as error:
+            print(f"WARNING: Could not record model-call audit event ({type(error).__name__})")
+
+    emit("model_call_started", call_details, started_at)
     try:
         import modal
         ocr = modal.Cls.from_name("folio-digitization", "DocumentOCR")()
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(ocr.run.remote, images)
-            return future.result(timeout=timeout)
-    except FuturesTimeoutError:
+            result = future.result(timeout=timeout)
+    except FuturesTimeoutError as error:
+        ended_at = datetime.now(timezone.utc).isoformat()
+        emit("model_call_failed", {
+            **call_details, "ended_at": ended_at,
+            "duration_ms": round((time.monotonic() - started_clock) * 1000),
+            "error_type": type(error).__name__, "will_retry": False,
+        }, ended_at)
         print(f"WARNING: Modal DocumentOCR did not return within {timeout}s; "
               f"falling back to Tesseract-only OCR. OCR cross-check unavailable.")
     except Exception as error:
+        ended_at = datetime.now(timezone.utc).isoformat()
+        emit("model_call_failed", {
+            **call_details, "ended_at": ended_at,
+            "duration_ms": round((time.monotonic() - started_clock) * 1000),
+            "error_type": type(error).__name__, "will_retry": False,
+        }, ended_at)
         import traceback
         print(f"WARNING: Modal DocumentOCR unavailable "
               f"({type(error).__name__}: {error}); "
               f"falling back to Tesseract-only OCR. "
               f"OCR cross-check will be unavailable.")
         traceback.print_exc()
+    else:
+        ended_at = datetime.now(timezone.utc).isoformat()
+        emit("model_call_completed", {
+            **call_details, "ended_at": ended_at,
+            "duration_ms": round((time.monotonic() - started_clock) * 1000),
+            "output_page_count": len(result),
+        }, ended_at)
+        return result
     return [{"words": [], "layout": [], "tables": [],
              "models": {"engine": "tesseract-only"}} for _ in images]
 
@@ -101,14 +151,27 @@ def progress_reporter(batch_id, attempt, source_id):
     return report
 
 
+def model_audit_reporter(batch_id, source_id):
+    def report(event_type, details, created):
+        store.call("record_history_event", source_id=source_id, batch_id=batch_id,
+                   event_type=event_type, actor="worker", details=details, created=created)
+    return report
+
+
 def extract_folio(source_id, batch_id, attempt):
     batch = store.call("batch", id=batch_id)
     source = batch["sources"][source_id]
     directory = RESULTS / batch_id / source_id / f"attempt-{attempt}"
+    lineage_id = uuid.uuid4().hex
+    store.call("record_history_event", source_id=source_id, batch_id=batch_id,
+               event_type="folio_extraction_started", actor="worker",
+               details={"attempt": attempt, "lineage_id": lineage_id})
     try:
         folio = process_folio(source, batch_id, str(directory), gpu_ocr,
-                              progress_reporter(batch_id, attempt, source_id))
-        store.call("put_folio", folio=folio, attempt=attempt)
+                              progress_reporter(batch_id, attempt, source_id),
+                              model_audit=model_audit_reporter(batch_id, source_id),
+                              lineage_id=lineage_id, attempt=attempt)
+        store.call("put_folio", folio=folio, attempt=attempt, lineage_id=lineage_id)
         return {"source_id": source_id, "ok": True}
     except Exception as error:
         # Private diagnostics stay in the server log; the public error carries no credentials.
@@ -116,7 +179,8 @@ def extract_folio(source_id, batch_id, attempt):
         traceback.print_exc()
         store.call("record_history_event", source_id=source_id, batch_id=batch_id,
                    event_type="folio_extraction_failed", actor="worker",
-                   details={"attempt": attempt, "error_type": type(error).__name__})
+                   details={"attempt": attempt, "error_type": type(error).__name__,
+                            "lineage_id": lineage_id})
         return {"source_id": source_id, "ok": False,
                 "error": f"{type(error).__name__}: extraction did not finish; retry or inspect the server log"}
 
@@ -335,19 +399,24 @@ def ingest_folio(folio_name, files):
     return store.call("put_source", source=ingest_images(folio_name, files, str(SOURCES)))
 
 
-def _reextract(batch_id, source_id, entry_id, revision):
+def _reextract(batch_id, source_id, entry_id, revision, lineage_id):
     folio = store.call("folio", batch_id=batch_id, source_id=source_id)
     if folio["revision"] != revision:
         store.call("record_history_event", source_id=source_id, batch_id=batch_id,
                    event_type="entry_reextract_abandoned", actor="worker",
-                   details={"entry_id": entry_id, "reason": "revision_changed"})
+                   details={"entry_id": entry_id, "reason": "revision_changed",
+                            "lineage_id": lineage_id})
         return {"error": "Revision changed; retry from refreshed page"}
     entry = next(e for e in folio["entries"] if e["id"] == entry_id)
     try:
         entry["reasons"] = []
         directory = Path(folio["directory"]) / "pages"
         entry["signals"] = entry_signals(entry, folio["pages"], directory)
-        result, usage = extract_entry(entry, folio, directory)
+        result, usage = extract_entry(
+            entry, folio, directory, model_audit_reporter(batch_id, source_id),
+            {"lineage_id": lineage_id, "revision": revision, "operation": "entry_reextract",
+             "phase": "entry_capture", "entry_id": entry_id, "entry_type": entry.get("entry_type"),
+             "page_numbers": sorted({region["page"] for region in entry["regions"]})})
     except Exception as error:
         import traceback
         traceback.print_exc()
@@ -362,17 +431,20 @@ def _reextract(batch_id, source_id, entry_id, revision):
                        action={"kind": "reextract_result", "entry_id": entry_id, "entry": result})
     store.call("record_history_event", source_id=source_id, batch_id=batch_id,
                event_type="entry_reextract_completed", actor="worker",
-               details={"entry_id": entry_id, "extraction_error": result.get("extraction_error", "")})
+               details={"entry_id": entry_id, "extraction_error": result.get("extraction_error", ""),
+                        "lineage_id": lineage_id})
     return saved
 
 
 def reextract(batch_id, source_id, entry_id, revision):
     worker_id = uuid.uuid4().hex
+    lineage_id = uuid.uuid4().hex
     cancellations[worker_id] = threading.Event()
     store.call("record_history_event", source_id=source_id, batch_id=batch_id,
                event_type="entry_reextract_started", actor="worker",
-               details={"entry_id": entry_id, "revision": revision})
-    threading.Thread(target=_reextract, args=(batch_id, source_id, entry_id, revision), daemon=True).start()
+               details={"entry_id": entry_id, "revision": revision, "lineage_id": lineage_id})
+    threading.Thread(target=_reextract,
+                     args=(batch_id, source_id, entry_id, revision, lineage_id), daemon=True).start()
     return worker_id
 
 

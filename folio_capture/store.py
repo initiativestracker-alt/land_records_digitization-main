@@ -271,7 +271,8 @@ class Store:
                                  batch_id=folio["batch_id"], actor="worker",
                                  details={"entry_count": len(folio.get("entries", [])),
                                           "revision": folio.get("revision", 1),
-                                          "attempt": batch["attempt"]})
+                                          "attempt": batch["attempt"],
+                                          "lineage_id": args.get("lineage_id", "")})
             return folio
         if operation in {"folio", "folios"}:
             column = "extracted" if args.get("version") == "extracted" else "payload"
@@ -320,7 +321,7 @@ class Store:
         if operation == "record_history_event":
             return record_history_event(db, args["source_id"], args["event_type"],
                                         batch_id=args.get("batch_id"), actor=args.get("actor", "system"),
-                                        details=args.get("details", {}))
+                                        details=args.get("details", {}), created=args.get("created"))
         if operation == "review":
             action_id = args["action_id"]
             old = db.execute("SELECT payload,batch_id,source_id FROM audit WHERE id=?", (action_id,)).fetchone()

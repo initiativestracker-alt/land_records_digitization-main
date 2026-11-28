@@ -43,8 +43,12 @@ function HistoryPage({sources,selectedId,onSelect,query,onQuery,data,loading,onR
     if(event.type==='batch_resumed')return `Batch resumed · attempt ${details.attempt||''}`
     if(event.type==='batch_status')return `Batch ${String(details.status||'updated').replaceAll('_',' ')}`
     if(event.type==='processing_stage')return details.stage||'Processing stage'
+    if(event.type==='folio_extraction_started')return `Extraction started · attempt ${details.attempt||''}`
     if(event.type==='folio_extraction_completed')return `Extraction saved · ${details.entry_count??0} entries`
     if(event.type==='folio_extraction_failed')return `Extraction failed · ${details.error_type||'worker error'}`
+    if(event.type==='model_call_started')return `Model request started · ${details.phase||details.operation||'processing'}`
+    if(event.type==='model_call_completed')return `Model request completed · ${details.duration_ms??0} ms`
+    if(event.type==='model_call_failed')return `Model request failed · ${details.error_type||'request error'}`
     if(event.type==='entry_reextract_started')return 'Entry re-extraction started'
     if(event.type==='entry_reextract_completed')return details.extraction_error?`Entry re-extraction failed · ${details.extraction_error}`:'Entry re-extraction completed'
     if(event.type==='entry_reextract_abandoned')return 'Entry re-extraction stopped · revision changed'
@@ -68,7 +72,7 @@ function HistoryPage({sources,selectedId,onSelect,query,onQuery,data,loading,onR
               <h3>{title(event)}</h3>
               <div className="history-event-context"><span>{event.actor||'system'}</span>{event.batch_id&&<span>Batch {event.batch_id.slice(0,8).toUpperCase()}</span>}{event.revision!=null&&<span>Revision {event.revision}</span>}</div>
               {Array.isArray(event.details?.changes)&&event.details.changes.length>0&&<div className="history-changes">{event.details.changes.map((change:{field:string,before:unknown,after:unknown},index:number)=><div className="history-change" key={`${change.field}-${index}`}><strong>{change.field}</strong><span>{value(change.before)}</span><b>→</b><span>{value(change.after)}</span></div>)}</div>}
-              {Object.entries(event.details||{}).filter(([key,item])=>!['changes','summary','note','legacy','stage'].includes(key)&&item!==''&&item!=null).length>0&&<div className="history-event-facts">{Object.entries(event.details||{}).filter(([key,item])=>!['changes','summary','note','legacy','stage'].includes(key)&&item!==''&&item!=null).map(([key,item])=><span key={key}><strong>{key.replaceAll('_',' ')}</strong><code>{value(item)}</code></span>)}</div>}
+              {Object.entries(event.details||{}).filter(([key,item])=>!['changes','summary','note','legacy','stage','started_at','ended_at'].includes(key)&&item!==''&&item!=null).length>0&&<div className="history-event-facts">{Object.entries(event.details||{}).filter(([key,item])=>!['changes','summary','note','legacy','stage','started_at','ended_at'].includes(key)&&item!==''&&item!=null).map(([key,item])=><span key={key}><strong>{key.replaceAll('_',' ')}</strong><code>{value(item)}</code></span>)}</div>}
               {event.details?.note&&<p className="history-note">“{event.details.note}”</p>}
               {event.details?.legacy&&<p className="history-legacy">Recovered from existing source records; detailed stage tracking was not yet enabled.</p>}
             </div>

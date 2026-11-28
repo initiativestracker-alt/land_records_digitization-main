@@ -9,6 +9,8 @@ import os
 import shutil
 from pathlib import Path
 import time
+import uuid
+from datetime import datetime, timezone
 from typing import Annotated
 
 from google import genai
@@ -103,12 +105,45 @@ quotes or placeholder [0,0,0,0] boxes. Every supplied box must have positive wid
 """
 
 
-def model_json(prompt, parts, response_model):
+def model_json(prompt, parts, response_model, audit_event=None, call_context=None):
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"],
                          http_options=types.HttpOptions(timeout=240_000))
     calls = []
+    context = call_context if call_context is not None else {}
+    call_group_id = uuid.uuid4().hex
+    parent_call_group_id = context.get("last_call_group_id")
+    context["last_call_group_id"] = call_group_id
+    context["call_group_sequence"] = context.get("call_group_sequence", 0) + 1
+
+    def emit(event_type, details, created):
+        if audit_event is None:
+            return
+        try:
+            audit_event(event_type, details, created)
+        except Exception as error:
+            print(f"WARNING: Could not record model-call audit event ({type(error).__name__})")
+
     try:
         for attempt in range(2):
+            call_id = uuid.uuid4().hex
+            started_at = datetime.now(timezone.utc).isoformat()
+            started_clock = time.monotonic()
+            lineage = {key: context[key] for key in (
+                "lineage_id", "attempt", "operation", "phase", "entry_id",
+                "entry_type", "page_numbers", "revision"
+            ) if context.get(key) is not None}
+            call_details = {
+                **lineage,
+                "call_id": call_id,
+                "call_group_id": call_group_id,
+                "parent_call_group_id": parent_call_group_id,
+                "call_group_sequence": context["call_group_sequence"],
+                "request_attempt": attempt + 1,
+                "started_at": started_at,
+                "model": os.environ.get("GEMINI_MODEL", "gemini-3.8-flash"),
+                "response_schema": response_model.__name__,
+            }
+            emit("model_call_started", call_details, started_at)
             try:
                 response = client.models.generate_content(
                     model=os.environ.get("GEMINI_MODEL", "gemini-3.8-flash"),
@@ -123,14 +158,35 @@ def model_json(prompt, parts, response_model):
                     finishes = [str(c.finish_reason) for c in response.candidates or []]
                     raise ValueError('Empty model JSON; finish reasons: ' + ', '.join(finishes))
                 parsed = response_model.model_validate_json(response.text or "")
-                return parsed.model_dump(), calls
             except Exception as error:
-                if attempt: raise
+                ended_at = datetime.now(timezone.utc).isoformat()
+                emit("model_call_failed", {
+                    **call_details,
+                    "started_at": started_at,
+                    "ended_at": ended_at,
+                    "duration_ms": round((time.monotonic() - started_clock) * 1000),
+                    "error_type": type(error).__name__,
+                    "will_retry": attempt == 0,
+                }, ended_at)
+                if attempt:
+                    raise
                 time.sleep(2)
                 prompt += "\nReturn complete valid JSON conforming to the supplied schema; do not omit required keys."
                 if isinstance(error, ValidationError):
                     prompt += '\nCorrect these validation errors: ' + json.dumps(
                         error.errors(include_input=False, include_url=False), default=str)
+            else:
+                ended_at = datetime.now(timezone.utc).isoformat()
+                usage = response.usage_metadata
+                emit("model_call_completed", {
+                    **call_details,
+                    "started_at": started_at,
+                    "ended_at": ended_at,
+                    "duration_ms": round((time.monotonic() - started_clock) * 1000),
+                    "input_tokens": usage.prompt_token_count if usage else None,
+                    "output_tokens": usage.candidates_token_count if usage else None,
+                }, ended_at)
+                return parsed.model_dump(), calls
     finally:
         client.close()
 
@@ -185,7 +241,7 @@ def registration_outside_entry(record, regions):
         for field in record['fields'])
 
 
-def extract_entry(entry, folio, directory):
+def extract_entry(entry, folio, directory, model_audit=None, model_context=None):
     if entry.get("status"):
         return entry, []
     schema = capture_schema()
@@ -261,24 +317,32 @@ Do not transcribe cancellation/suppressed entries. Generic flags are not folio-g
     context_regions = [{"page": p, "box": [0, 0, 1000, 1000]}
                        for p in sorted({r["page"] for r in entry["regions"]})]
     parts = image_parts(directory, context_regions) + image_parts(directory, entry["regions"])
-    result, usage = model_json(prompt, parts, Extraction)
+    context = dict(model_context or {})
+    context.setdefault("operation", "entry_extraction")
+    context.setdefault("phase", "entry_capture")
+    context.setdefault("entry_id", entry.get("id"))
+    context.setdefault("entry_type", entry.get("entry_type"))
+    context.setdefault("page_numbers", sorted({r["page"] for r in entry["regions"]}))
+    result, usage = model_json(prompt, parts, Extraction, model_audit, context)
     returned_ids = {r["record_id"] for r in result["records"]}
     missing_parents = {r["parent_id"] for r in result["records"] if r["parent_id"] and r["parent_id"] not in returned_ids}
     invalid_fields = [r["table"] + "." + f["name"] for r in result["records"] for f in r["fields"]
                       if r["table"] not in rules or f["name"] not in rules[r["table"]]]
     if missing_parents or invalid_fields:
+        context["phase"] = "schema_validation_retry"
         result, retry_usage = model_json(prompt + "\nYour prior output references missing local parent records: "
             + json.dumps(sorted(missing_parents)) + " and unknown table/field pairs: " + json.dumps(invalid_fields)
             + ". Return the entire extraction again using only the allowed tables/fields and including actual parent records. "
             "A parent_id can only name a record_id included in this response; root records have empty parent_id. "
             "Do not invent parents or use database IDs as local parent links. Prior output: " + json.dumps(result),
-            parts, Extraction)
+            parts, Extraction, model_audit, context)
         usage.extend(retry_usage)
     orient_sources(result, folio["pages"])
     suspect = [r for r in result['records'] if r['table']=='FT_FOLIO_TEXT'
                and registration_outside_entry(r, entry['regions'])]
     if suspect:
         registration_rules = {k:v for k,v in rules['FT_FOLIO_TEXT'].items() if k in REGISTRATION_FIELDS}
+        context["phase"] = "registration_recheck"
         review, retry_usage = model_json(
             'Recheck registration attribution for ONLY the target entry below. The previous '
             'registration evidence lies in a different vertical block. It may belong to a '
@@ -289,7 +353,8 @@ Do not transcribe cancellation/suppressed entries. Generic flags are not folio-g
             'Return only FT_FOLIO_TEXT records with the same record_id and parent_id, and all four '
             'registration fields. Use ORIGINAL full-page boxes, not crop-relative coordinates.\n'
             + json.dumps({'target':{k:entry[k] for k in ['entry_type','regions','label'] if k in entry},
-                          'rules':registration_rules, 'prior_records':suspect}), parts, Extraction)
+                          'rules':registration_rules, 'prior_records':suspect}), parts, Extraction,
+            model_audit, context)
         expected = {r['record_id']:r for r in suspect}
         if len(review['records']) != len(expected) or {r['record_id'] for r in review['records']} != set(expected):
             raise ValueError('Registration review changed target record IDs')
@@ -363,7 +428,7 @@ Do not transcribe cancellation/suppressed entries. Generic flags are not folio-g
     return validate_entry(entry, folio["pages"]), usage
 
 
-def inventory_folio(pages, page_dir, source_filename):
+def inventory_folio(pages, page_dir, source_filename, model_audit=None, model_context=None):
     prompt = f"""Inventory ALL {len(pages)} supplied pages of one source folio.
 Identify the legal folio number from document headers, NOT the source filename {source_filename}.
 For metadata_evidence provide each populated metadata field's short source quote and tight
@@ -429,7 +494,7 @@ never for legal body/margin entries. Metadata sources must locate actual header 
 Any SEE FOLIO CONTINUATION without matching supplied continuation must be noted as a gap.
 OCR/layout hints (may contain errors): {json.dumps([{'page':p['page'], 'layout':p['paddle'].get('layout',[]), 'tables':p['paddle'].get('tables',[]), 'text':' '.join(w['text'] for w in p['tesseract']['words'])} for p in pages])}
 """
-    result, usage = model_json(prompt, image_parts(page_dir), Inventory)
+    result, usage = model_json(prompt, image_parts(page_dir), Inventory, model_audit, model_context)
     orient_boxes(result["metadata_sources"], pages, lambda region: list(result["metadata"].values()))
     for field, evidence in result["metadata_evidence"].items():
         orient_boxes(evidence, pages,
@@ -440,7 +505,8 @@ OCR/layout hints (may contain errors): {json.dumps([{'page':p['page'], 'layout':
     return result, usage
 
 
-def process_folio(source, batch_id, directory, gpu_ocr, progress=lambda stage: None):
+def process_folio(source, batch_id, directory, gpu_ocr, progress=lambda stage: None,
+                  model_audit=None, lineage_id=None, attempt=1):
     started = time.monotonic()
     directory = Path(directory); directory.mkdir(parents=True, exist_ok=True)
     fingerprint = hashlib.sha256((source["hash"] + capture_schema()["hash"] + PIPELINE_VERSION
@@ -478,7 +544,13 @@ def process_folio(source, batch_id, directory, gpu_ocr, progress=lambda stage: N
     paddle_path = cache / "paddle.json"
     if paddle_path.exists(): paddle = json.loads(paddle_path.read_text())
     else:
-        paddle = gpu_ocr([p.read_bytes() for p in sorted(page_dir.glob("page-*.png"))])
+        images = [p.read_bytes() for p in sorted(page_dir.glob("page-*.png"))]
+        if model_audit is None:
+            paddle = gpu_ocr(images)
+        else:
+            paddle = gpu_ocr(images, model_audit, {
+                "lineage_id": lineage_id, "attempt": attempt, "operation": "page_ocr",
+                "phase": "layout_ocr", "page_numbers": [p["page"] for p in pages]})
         if len(paddle) != len(pages): raise ValueError("GPU OCR page count mismatch")
         atomic_write(paddle_path, json.dumps(paddle).encode())
     for page, evidence in zip(pages, paddle): page["paddle"] = evidence
@@ -487,7 +559,10 @@ def process_folio(source, batch_id, directory, gpu_ocr, progress=lambda stage: N
     usage = []
     if inventory_path.exists(): inventory = json.loads(inventory_path.read_text())
     else:
-        inventory, calls = inventory_folio(pages, page_dir, source["filename"])
+        inventory, calls = inventory_folio(
+            pages, page_dir, source["filename"], model_audit,
+            {"lineage_id": lineage_id, "attempt": attempt, "operation": "folio_inventory",
+             "phase": "inventory", "page_numbers": [p["page"] for p in pages]})
         usage.extend(calls)
         atomic_write(inventory_path, json.dumps(inventory).encode())
     folio = {"batch_id": batch_id, "source_id": source["id"], "source_filename": source["filename"],
@@ -531,7 +606,15 @@ def process_folio(source, batch_id, directory, gpu_ocr, progress=lambda stage: N
             entry["reasons"].append("CANCELLATION_NEEDS_VISUAL_CONFIRMATION")
         progress(f"Working on entry {index}/{len(inventory['entries'])} ({ENTRY_WORKERS} in parallel)")
         try:
-            entry, calls = extract_entry(entry, folio, page_dir)
+            if model_audit is None:
+                entry, calls = extract_entry(entry, folio, page_dir)
+            else:
+                entry, calls = extract_entry(
+                    entry, folio, page_dir, model_audit,
+                    {"lineage_id": lineage_id, "attempt": attempt,
+                     "operation": "entry_extraction", "phase": "entry_capture",
+                     "entry_id": entry_id, "entry_type": entry.get("entry_type"),
+                     "page_numbers": sorted({r["page"] for r in entry["regions"]})})
         except Exception as error:
             import traceback
             traceback.print_exc()

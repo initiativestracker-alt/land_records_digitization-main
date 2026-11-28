@@ -1,6 +1,6 @@
 """Run: .venv/bin/python test_capture.py. No external services needed."""
 import json, os, tempfile, uuid
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from pathlib import Path
 from fastapi.testclient import TestClient
 from folio_capture.api import create_app
@@ -40,9 +40,52 @@ def check_orientation():
         assert orient_box(transfer['box'], pages[0], [transfer['quote'], evidence['value'] or '']) == [175.0, 486.0, 344.0, 501.0]
 
 
+def check_model_call_audit():
+    from pydantic import BaseModel
+    from folio_capture.engine import model_json
+
+    os.environ.setdefault("GEMINI_API_KEY", "test-key")
+
+    class Reply(BaseModel):
+        ok: bool
+
+    response = Mock()
+    response.text = '{"ok":true}'
+    response.usage_metadata = Mock(prompt_token_count=3, candidates_token_count=2)
+    client = Mock()
+    client.models.generate_content.side_effect = [TimeoutError(), response, response]
+    events = []
+    context = {"lineage_id": "lineage-1", "attempt": 2, "operation": "entry_extraction",
+               "phase": "entry_capture", "entry_id": "entry-7", "entry_type": "Lease",
+               "page_numbers": [1, 2]}
+    audit = lambda event_type, details, created: events.append(
+        {"type": event_type, "details": details, "time": created})
+    with patch("folio_capture.engine.genai.Client", return_value=client), \
+            patch("folio_capture.engine.time.sleep"):
+        result, usage = model_json("private prompt", [], Reply, audit, context)
+        context["phase"] = "schema_validation_retry"
+        model_json("private retry prompt", [], Reply, audit, context)
+
+    assert result == {"ok": True} and len(usage) == 1
+    assert [event["type"] for event in events] == [
+        "model_call_started", "model_call_failed", "model_call_started",
+        "model_call_completed", "model_call_started", "model_call_completed"]
+    first, retry, followup = events[0], events[2], events[4]
+    assert first["details"]["lineage_id"] == retry["details"]["lineage_id"] == "lineage-1"
+    assert first["details"]["call_group_id"] == retry["details"]["call_group_id"]
+    assert first["details"]["call_id"] != retry["details"]["call_id"]
+    assert retry["details"]["request_attempt"] == 2
+    assert followup["details"]["parent_call_group_id"] == first["details"]["call_group_id"]
+    assert first["details"]["entry_id"] == "entry-7"
+    assert events[1]["details"]["will_retry"] is True
+    assert events[3]["details"]["duration_ms"] >= 0
+    assert events[3]["details"]["input_tokens"] == 3
+
+
 def main():
     check()
     check_orientation()
+    check_model_call_audit()
     wrong_box = {'box': [170, 475, 182, 520], 'quote': '1978'}
     page_ocr = {'tesseract': {'words': [{'text': '1978', 'box': [280, 250, 330, 265]}]}}
     assert locate(wrong_box, '1978', page_ocr) == [
@@ -60,6 +103,10 @@ def main():
         bid=batch['id']
         store.call('update_batch',id=bid,changes={'status':'running'},actor='worker')
         store.call('update_batch',id=bid,source_id='parcel',stage='Rendering and OCR')
+        call_started=batch['created']
+        store.call('record_history_event',source_id='parcel',batch_id=bid,
+                   event_type='model_call_started',actor='worker',created=call_started,
+                   details={'lineage_id':'lineage-test','call_id':'call-test'})
         entry={'id':'entry','entry_type':'Description of Land','status':'','regions':[{'page':1,'box':[0,0,1000,1000]}], 'attributes':{'FT_FOLIO_TEXT':[{'REG_ON_FIRST_REG':'N'}]},'field_evidence':{},'relationships':[],'reasons':[],'review_status':'needs_review'}
         folio={'batch_id':bid,'source_id':'parcel','source_filename':'parcel.pdf','revision':1,'metadata':{'folio_number':'123'},'pages':[{}],'entries':[entry],'issues':[],'directory':root}
         store.call('put_folio', folio=folio, attempt=1)
@@ -90,6 +137,8 @@ def main():
         event_types=[event['type'] for event in events]
         assert event_types[0]=='source_uploaded'
         assert {'batch_queued','batch_status','processing_stage','folio_extraction_completed','review_action'} <= set(event_types)
+        call_event=next(event for event in events if event['type']=='model_call_started')
+        assert call_event['time']==call_started and call_event['details']['lineage_id']=='lineage-test'
         identity_change=next(event for event in events if event['type']=='review_action' and event['details']['kind']=='metadata')
         assert identity_change['details']['changes']==[{'field':'folio_number','before':'123','after':'456'}]
         cancelled=json.loads(json.dumps(entry));cancelled['status']='Y';validate_entry(cancelled,[{}]);assert not cancelled['attributes']
