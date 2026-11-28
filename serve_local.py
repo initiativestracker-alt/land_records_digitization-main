@@ -223,16 +223,57 @@ def read_page(directory, page):
     return read_artifact(str(Path(directory) / "pages" / f"page-{page:04d}.png"))
 
 
+def _folio_label(folio):
+    """Best-effort folio identifier for a QA batch name.
+
+    Prefers the extracted folio number, then the source filename stem. Falls back
+    to the source id's leading hex only when neither is available.
+    """
+    label = (folio.get("metadata") or {}).get("folio_number") \
+        or folio.get("folio_name") \
+        or Path(folio.get("source_filename", "")).stem
+    if not label:
+        label = folio.get("source_id", "folio").split("-")[0]
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "-", str(label)).strip("-_")
+    return cleaned or "folio"
+
+
+def _qa_batch_name(folios, root):
+    """Human-readable QA batch folder name based on the folios it contains.
+
+    Single folio:  ``Batch_folio-23548``
+    Few folios:    ``Batch_folios-23548-24596``
+    Many folios:   ``Batch_folios-23548-38639_5``  (first, last, count)
+    Re-pushes get a version suffix: ``Batch_folio-23548_v2``, ``_v3``, ...
+    """
+    labels = [_folio_label(f) for f in folios]
+    labels = list(dict.fromkeys(labels))  # dedupe, keep order
+    if len(labels) == 1:
+        base = f"Batch_folio-{labels[0]}"
+    elif len(labels) <= 3:
+        base = "Batch_folios-" + "-".join(labels)
+    else:
+        base = f"Batch_folios-{labels[0]}-{labels[-1]}_{len(labels)}"
+    # Version suffix if a previous push of the same logical batch exists.
+    name = base
+    version = 2
+    while (root / name).exists():
+        name = f"{base}_v{version}"
+        version += 1
+    return name
+
+
 def push_to_qa(batch_id, batch, folios):
     """Write a finished batch into the QA delivery root.
 
     The QA ingester treats every folder directly under its root as one batch and reads the
     folios from the ZIPs inside it, so this writes
-    ``<QA_DELIVERY_ROOT>/Batch_<id>/delivery.zip`` holding each folio's values CSV,
-    coordinate CSV and rendered page images, plus the batch manifest.
+    ``<QA_DELIVERY_ROOT>/Batch_folio-<n>/delivery.zip`` holding each folio's values CSV,
+    coordinate CSV and rendered page images, plus the batch manifest. The folder is named
+    after the folio number(s) for clarity in QA Allocation.
     """
     root = qa_delivery_root()
-    batch_name = f"Batch_{batch_id[:8]}"
+    batch_name = _qa_batch_name(folios, root)
     target = root / batch_name
     target.mkdir(parents=True, exist_ok=True)
     manifest = {"batch_id": batch_id, "version": "current", "batch_name": batch_name,
@@ -240,6 +281,12 @@ def push_to_qa(batch_id, batch, folios):
                 "errors": batch["errors"], "schema_hash": batch["schema_hash"],
                 "revisions": {f["source_id"]: f["revision"] for f in folios}}
     atomic_write(target / "delivery.zip", qa_batch_zip(folios, manifest, read_page))
+    # Record the QA folder name on the batch so deletion can remove it precisely.
+    try:
+        store.call("update_batch", id=batch_id, changes={"qa_batch_name": batch_name})
+    except Exception:
+        # Non-fatal: the file is already written; deletion falls back to the old name.
+        pass
     return {"batch": batch_name, "folder": str(target), "zip": "delivery.zip", "folios": len(folios)}
 
 
@@ -247,11 +294,16 @@ def delete_batch_files(batch_id, batch):
     """Remove a deleted batch's disk artifacts and its QA delivery folder.
 
     The QA workspace ingests every folder directly under its delivery root, so
-    dropping ``sample_delivery/Batch_<id8>`` and re-running ``qa_ingest.py``
-    (automatic via the systemd path unit on the VM) removes the batch from QA.
+    dropping its folder and re-running ``qa_ingest.py`` (automatic via the systemd
+    path unit on the VM) removes the batch from QA.
     """
     shutil.rmtree(RESULTS / batch_id, ignore_errors=True)
-    shutil.rmtree(qa_delivery_root() / f"Batch_{batch_id[:8]}", ignore_errors=True)
+    qa_name = batch.get("qa_batch_name")
+    if qa_name:
+        shutil.rmtree(qa_delivery_root() / qa_name, ignore_errors=True)
+    else:
+        # Backward compat for batches pushed before folio-based naming existed.
+        shutil.rmtree(qa_delivery_root() / f"Batch_{batch_id[:8]}", ignore_errors=True)
 
 
 def ingest_pdf(filename, content, preferred_id=None):
