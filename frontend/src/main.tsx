@@ -30,6 +30,9 @@ const uuid = ():string => { const b = new Uint8Array(16)
   if (crypto.getRandomValues) crypto.getRandomValues(b); else for (let i=0;i<16;i++) b[i] = Math.random()*256
   b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128
   return [...b].map((x,i)=>(i===4||i===6||i===8||i===10?'-':'')+x.toString(16).padStart(2,'0')).join('') }
+// Intelligent QA is a separate static workspace. Point the sidebar link at its
+// deployment with VITE_QA_URL (a base URL or path); defaults to /qa/ beside this app.
+const QA_ALLOCATION_URL = `${(import.meta.env.VITE_QA_URL || '/qa/').replace(/\/+$/,'')}/LPS_QA_Allocation.html`
 
 type HistoryPageProps = {sources:Source[],selectedId:string,onSelect:(id:string)=>void,query:string,onQuery:(value:string)=>void,data:SourceHistory|null,loading:boolean,onRetry:()=>void}
 function HistoryPage({sources,selectedId,onSelect,query,onQuery,data,loading,onRetry}:HistoryPageProps) {
@@ -147,7 +150,7 @@ function App() {
   const fieldEvidenceSources = locatedSources.length ? locatedSources : rawEvidenceSources
   return <div className="app-shell">
     <aside className="sidebar"><a className="brand" href="/"><span className="brand-mark">f.</span><span>folio<span className="brand-caption">LAND RECORD CAPTURE</span></span></a>
-      <div className="nav-label">WORKSPACE</div><button className={!folio&&!historyMode?'nav-item selected':'nav-item'} onClick={showWorkspace}><span>▦</span> Batch workspace</button><button className={historyMode?'nav-item selected':'nav-item'} onClick={()=>showHistory()}><span>◷</span> Audit history</button>
+      <div className="nav-label">WORKSPACE</div><button className={!folio&&!historyMode?'nav-item selected':'nav-item'} onClick={showWorkspace}><span>▦</span> Batch workspace</button><button className={historyMode?'nav-item selected':'nav-item'} onClick={()=>showHistory()}><span>◷</span> Audit history</button><a className="nav-item" href={QA_ALLOCATION_URL} target="_blank" rel="noreferrer"><span>◈</span> Intelligent QA</a>
 <div className="nav-label">RECENT BATCHES</div>{batches.slice(0,8).map(b=>{const date=new Date(b.created).toLocaleDateString(undefined,{month:'short',day:'numeric'});const stems=b.source_ids.map(id=>sources.find(s=>s.id===id)?.filename?.replace(/\.[^.]+$/,'')).filter(Boolean) as string[];const label=stems.length===1?`${date} · folios (${stems[0]})`:`${date} · ${b.source_ids.length} folios`;const same=batches.filter(x=>{const d=new Date(x.created).toLocaleDateString(undefined,{month:'short',day:'numeric'});const s=x.source_ids.map(id=>sources.find(s=>s.id===id)?.filename?.replace(/\.[^.]+$/,'')).filter(Boolean);return (s.length===1?`${d} · folios (${s[0]})`:`${d} · ${s.length} folios`)===label;});const display=same.length>1?`${label}_${same.filter(x=>new Date(x.created)<new Date(b.created)).length+1}`:label;return <button key={b.id} className={`batch-nav ${batch?.id===b.id?'selected':''}`} onClick={()=>task(async()=>{setHistoryMode(false);await loadBatch(b.id)})}><span>{display}</span><small>{b.status.replaceAll('_',' ')}</small></button>})}
       <div className="sidebar-foot"><span className="live-dot"/>Protected workspace<small>Human review · source evidence</small></div>
     </aside>

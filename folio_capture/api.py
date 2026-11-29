@@ -35,7 +35,7 @@ class ReviewRequest(BaseModel):
     action: dict
 
 
-def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, read_artifact, frontend=None, ingest_folio=None, push_to_qa=None, delete_batch=None, delete_source=None):
+def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, read_artifact, frontend=None, ingest_folio=None, push_to_qa=None, delete_batch=None, delete_source=None, qa_workspace=None):
     username, password = os.environ.get("APP_USERNAME"), os.environ.get("APP_PASSWORD")
     if not username or not password or len(password) < 16:
         raise RuntimeError("APP_USERNAME and a strong APP_PASSWORD must be configured")
@@ -306,6 +306,11 @@ def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, re
     frontend = Path(frontend or Path(__file__).resolve().parent.parent / "frontend/dist")
     if (frontend / "assets").exists():
         app.mount("/assets", StaticFiles(directory=frontend / "assets"), name="assets")
+
+    # The Intelligent QA workspace is a separate static site; expose it under /qa so
+    # the sidebar link resolves. Registered before the SPA catch-all so it wins.
+    if qa_workspace and Path(qa_workspace).is_dir():
+        app.mount("/qa", StaticFiles(directory=qa_workspace, html=True), name="qa")
 
     @app.get("/{path:path}")
     async def ui(path: str):

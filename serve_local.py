@@ -502,6 +502,7 @@ def reextract(batch_id, source_id, entry_id, revision):
 
 def build():
     frontend = ROOT / "frontend" / "dist"
+    qa_workspace = Path(os.getenv("QA_WEB_ROOT", ROOT.parent / "lpsdemointelligentqa"))
     return create_app(
         lambda operation, **args: store.call(operation, **args),
         launch_batch,
@@ -514,6 +515,7 @@ def build():
         push_to_qa=push_to_qa,
         delete_batch=delete_batch_files,
         delete_source=delete_source_files,
+        qa_workspace=str(qa_workspace) if qa_workspace.is_dir() else None,
     )
 
 
