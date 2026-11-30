@@ -104,6 +104,15 @@ def gpu_ocr(images, model_audit=None, model_context=None):
         except Exception as error:
             print(f"WARNING: Could not record model-call audit event ({type(error).__name__})")
 
+    modal_enabled = os.getenv("USE_MODAL_OCR", "1").strip().lower() not in {"0", "false", "no", "off"}
+    if not modal_enabled or not context.get("use_model", True):
+        reason = "USE_MODAL_OCR disabled" if not modal_enabled else "use_model disabled by operator"
+        ended_at = datetime.now(timezone.utc).isoformat()
+        emit("model_call_skipped", {**call_details, "ended_at": ended_at, "reason": reason}, ended_at)
+        print(f"WARNING: Modal DocumentOCR skipped ({reason}); using Tesseract-only OCR.")
+        return [{"words": [], "layout": [], "tables": [],
+                 "models": {"engine": "tesseract-only"}} for _ in images]
+
     emit("model_call_started", call_details, started_at)
     try:
         import modal
@@ -451,7 +460,7 @@ def ingest_folio(folio_name, files):
     return store.call("put_source", source=ingest_images(folio_name, files, str(SOURCES)))
 
 
-def _reextract(batch_id, source_id, entry_id, revision, lineage_id, use_model=True):
+def _reextract(batch_id, source_id, entry_id, revision, lineage_id):
     folio = store.call("folio", batch_id=batch_id, source_id=source_id)
     if folio["revision"] != revision:
         store.call("record_history_event", source_id=source_id, batch_id=batch_id,
@@ -468,8 +477,7 @@ def _reextract(batch_id, source_id, entry_id, revision, lineage_id, use_model=Tr
             entry, folio, directory, model_audit_reporter(batch_id, source_id),
             {"lineage_id": lineage_id, "revision": revision, "operation": "entry_reextract",
              "phase": "entry_capture", "entry_id": entry_id, "entry_type": entry.get("entry_type"),
-             "page_numbers": sorted({region["page"] for region in entry["regions"]})},
-            use_model=use_model)
+             "page_numbers": sorted({region["page"] for region in entry["regions"]})})
     except Exception as error:
         import traceback
         traceback.print_exc()
@@ -489,16 +497,15 @@ def _reextract(batch_id, source_id, entry_id, revision, lineage_id, use_model=Tr
     return saved
 
 
-def reextract(batch_id, source_id, entry_id, revision, use_model=True):
+def reextract(batch_id, source_id, entry_id, revision):
     worker_id = uuid.uuid4().hex
     lineage_id = uuid.uuid4().hex
     cancellations[worker_id] = threading.Event()
     store.call("record_history_event", source_id=source_id, batch_id=batch_id,
                event_type="entry_reextract_started", actor="worker",
-               details={"entry_id": entry_id, "revision": revision, "lineage_id": lineage_id,
-                        "use_model": use_model})
+               details={"entry_id": entry_id, "revision": revision, "lineage_id": lineage_id})
     threading.Thread(target=_reextract,
-                     args=(batch_id, source_id, entry_id, revision, lineage_id, use_model), daemon=True).start()
+                     args=(batch_id, source_id, entry_id, revision, lineage_id), daemon=True).start()
     return worker_id
 
 

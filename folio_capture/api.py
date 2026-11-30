@@ -200,12 +200,10 @@ def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, re
         return value
 
     @app.post("/api/batches/{batch_id}/folios/{source_id}/entries/{entry_id}/reextract", status_code=202)
-    async def extract_again(batch_id: str, source_id: str, entry_id: str,
-                            body: dict = None):
-        use_model = True if body is None else body.get("use_model", True)
+    async def extract_again(batch_id: str, source_id: str, entry_id: str):
         value = await call("folio", batch_id=batch_id, source_id=source_id)
         if not any(e["id"] == entry_id for e in value["entries"]): raise HTTPException(404, "Entry not found")
-        task = await asyncio.to_thread(reextract, batch_id, source_id, entry_id, value["revision"], use_model)
+        task = await asyncio.to_thread(reextract, batch_id, source_id, entry_id, value["revision"])
         return {"task_id": task, "message": "Extracting the selected source region; refresh to see the proposed attributes."}
 
     @app.get("/api/batches/{batch_id}/folios/{source_id}/audit")
