@@ -574,8 +574,7 @@ def process_folio(source, batch_id, directory, gpu_ocr, progress=lambda stage: N
         inventory, calls = inventory_folio(
             pages, page_dir, source["filename"], model_audit,
             {"lineage_id": lineage_id, "attempt": attempt, "operation": "folio_inventory",
-             "phase": "inventory", "page_numbers": [p["page"] for p in pages]},
-            use_model=use_model)
+             "phase": "inventory", "page_numbers": [p["page"] for p in pages]})
         usage.extend(calls)
         atomic_write(inventory_path, json.dumps(inventory).encode())
     folio = {"batch_id": batch_id, "source_id": source["id"], "source_filename": source["filename"],
