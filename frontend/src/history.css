@@ -1,6 +1,70 @@
 .history-page .page-heading {
-  margin-bottom: 24px;
+  margin-bottom: 16px;
 }
+
+.history-settings {
+  margin-bottom: 18px;
+}
+
+.use-model-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  user-select: none;
+  padding: 8px 14px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.use-model-toggle input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.use-model-switch {
+  position: relative;
+  width: 36px;
+  height: 20px;
+  background: #cbd2d9;
+  border-radius: 999px;
+  transition: background .15s ease;
+  flex: 0 0 auto;
+}
+
+.use-model-switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  background: #fff;
+  border-radius: 50%;
+  transition: transform .15s ease;
+  box-shadow: 0 1px 3px rgba(0,0,0,.2);
+}
+
+.use-model-toggle input:checked + .use-model-switch {
+  background: var(--green);
+}
+
+.use-model-toggle input:checked + .use-model-switch::after {
+  transform: translateX(16px);
+}
+
+.use-model-label {
+  color: var(--text);
+}
+
+.use-model-label strong {
+  font-weight: 600;
+}
+
 
 .history-layout {
   display: grid;

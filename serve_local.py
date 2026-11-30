@@ -158,19 +158,19 @@ def model_audit_reporter(batch_id, source_id):
     return report
 
 
-def extract_folio(source_id, batch_id, attempt):
+def extract_folio(source_id, batch_id, attempt, use_model=True):
     batch = store.call("batch", id=batch_id)
     source = batch["sources"][source_id]
     directory = RESULTS / batch_id / source_id / f"attempt-{attempt}"
     lineage_id = uuid.uuid4().hex
     store.call("record_history_event", source_id=source_id, batch_id=batch_id,
                event_type="folio_extraction_started", actor="worker",
-               details={"attempt": attempt, "lineage_id": lineage_id})
+               details={"attempt": attempt, "lineage_id": lineage_id, "use_model": use_model})
     try:
         folio = process_folio(source, batch_id, str(directory), gpu_ocr,
                               progress_reporter(batch_id, attempt, source_id),
                               model_audit=model_audit_reporter(batch_id, source_id),
-                              lineage_id=lineage_id, attempt=attempt)
+                              lineage_id=lineage_id, attempt=attempt, use_model=use_model)
         store.call("put_folio", folio=folio, attempt=attempt, lineage_id=lineage_id)
         return {"source_id": source_id, "ok": True}
     except Exception as error:
@@ -180,12 +180,12 @@ def extract_folio(source_id, batch_id, attempt):
         store.call("record_history_event", source_id=source_id, batch_id=batch_id,
                    event_type="folio_extraction_failed", actor="worker",
                    details={"attempt": attempt, "error_type": type(error).__name__,
-                            "lineage_id": lineage_id})
+                            "lineage_id": lineage_id, "use_model": use_model})
         return {"source_id": source_id, "ok": False,
                 "error": f"{type(error).__name__}: extraction did not finish; retry or inspect the server log"}
 
 
-def run_batch(batch_id, attempt, cancelled):
+def run_batch(batch_id, attempt, cancelled, use_model=True):
     batch = store.call("batch", id=batch_id)
     store.call("update_batch", id=batch_id, attempt=attempt, changes={"status": "running"})
     remaining = [s for s in batch["source_ids"] if s not in batch["completed"]]
@@ -193,7 +193,7 @@ def run_batch(batch_id, attempt, cancelled):
     for source_id in remaining:
         if cancelled.is_set():
             return store.call("update_batch", id=batch_id, attempt=attempt, changes={"status": "interrupted"})
-        result = extract_folio(source_id, batch_id, attempt)
+        result = extract_folio(source_id, batch_id, attempt, use_model=use_model)
         if not result["ok"]:
             errors[result["source_id"]] = result["error"]
     if cancelled.is_set():
@@ -225,10 +225,10 @@ def _heartbeat(batch_id, attempt, stop):
             break
 
 
-def _run_batch_safe(batch_id, attempt, cancelled, stop_heartbeat):
+def _run_batch_safe(batch_id, attempt, cancelled, stop_heartbeat, use_model=True):
     """run_batch wrapper that always stops the heartbeat and records crashes."""
     try:
-        run_batch(batch_id, attempt, cancelled)
+        run_batch(batch_id, attempt, cancelled, use_model=use_model)
     except Exception:
         import traceback
         traceback.print_exc()
@@ -244,13 +244,13 @@ def _run_batch_safe(batch_id, attempt, cancelled, stop_heartbeat):
         stop_heartbeat.set()
 
 
-def launch_batch(batch_id, attempt):
+def launch_batch(batch_id, attempt, use_model=True):
     worker_id = uuid.uuid4().hex
     cancelled = threading.Event()
     cancellations[worker_id] = cancelled
     stop_heartbeat = threading.Event()
     threading.Thread(target=_run_batch_safe,
-                     args=(batch_id, attempt, cancelled, stop_heartbeat), daemon=True).start()
+                     args=(batch_id, attempt, cancelled, stop_heartbeat, use_model), daemon=True).start()
     threading.Thread(target=_heartbeat, args=(batch_id, attempt, stop_heartbeat), daemon=True).start()
     # The heartbeat is owned by the worker_id; interrupt/cancel stops it.
     cancellations[worker_id + "_heartbeat"] = stop_heartbeat
@@ -451,7 +451,7 @@ def ingest_folio(folio_name, files):
     return store.call("put_source", source=ingest_images(folio_name, files, str(SOURCES)))
 
 
-def _reextract(batch_id, source_id, entry_id, revision, lineage_id):
+def _reextract(batch_id, source_id, entry_id, revision, lineage_id, use_model=True):
     folio = store.call("folio", batch_id=batch_id, source_id=source_id)
     if folio["revision"] != revision:
         store.call("record_history_event", source_id=source_id, batch_id=batch_id,
@@ -468,7 +468,8 @@ def _reextract(batch_id, source_id, entry_id, revision, lineage_id):
             entry, folio, directory, model_audit_reporter(batch_id, source_id),
             {"lineage_id": lineage_id, "revision": revision, "operation": "entry_reextract",
              "phase": "entry_capture", "entry_id": entry_id, "entry_type": entry.get("entry_type"),
-             "page_numbers": sorted({region["page"] for region in entry["regions"]})})
+             "page_numbers": sorted({region["page"] for region in entry["regions"]})},
+            use_model=use_model)
     except Exception as error:
         import traceback
         traceback.print_exc()
@@ -488,15 +489,16 @@ def _reextract(batch_id, source_id, entry_id, revision, lineage_id):
     return saved
 
 
-def reextract(batch_id, source_id, entry_id, revision):
+def reextract(batch_id, source_id, entry_id, revision, use_model=True):
     worker_id = uuid.uuid4().hex
     lineage_id = uuid.uuid4().hex
     cancellations[worker_id] = threading.Event()
     store.call("record_history_event", source_id=source_id, batch_id=batch_id,
                event_type="entry_reextract_started", actor="worker",
-               details={"entry_id": entry_id, "revision": revision, "lineage_id": lineage_id})
+               details={"entry_id": entry_id, "revision": revision, "lineage_id": lineage_id,
+                        "use_model": use_model})
     threading.Thread(target=_reextract,
-                     args=(batch_id, source_id, entry_id, revision, lineage_id), daemon=True).start()
+                     args=(batch_id, source_id, entry_id, revision, lineage_id, use_model), daemon=True).start()
     return worker_id
 
 

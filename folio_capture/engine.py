@@ -105,9 +105,41 @@ quotes or placeholder [0,0,0,0] boxes. Every supplied box must have positive wid
 """
 
 
-def model_json(prompt, parts, response_model, audit_event=None, call_context=None):
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"],
-                         http_options=types.HttpOptions(timeout=240_000))
+def request_error_facts(error):
+    """The API status behind a failed request; ``error_type`` alone cannot tell 404 from 429."""
+    code = getattr(error, "code", None)
+    status = getattr(error, "status", None)
+    message = " ".join(str(getattr(error, "message", None) or error).split())[:500]
+    facts = {"error_code": code, "error_status": status, "error_message": message}
+    return {key: value for key, value in facts.items() if value not in (None, "")}
+
+
+def empty_model(model_cls):
+    """A schema-valid empty instance of ``model_cls`` for use when the model is disabled.
+
+    Required list and dict fields become ``[]``/``{}``; nested models are built recursively;
+    scalar fields fall back to their declared default or ``None``.
+    """
+    values = {}
+    for name, field in model_cls.model_fields.items():
+        annotation = field.annotation
+        origin = getattr(annotation, "__origin__", None)
+        if origin is list:
+            values[name] = []
+        elif origin is dict:
+            values[name] = {}
+        elif isinstance(annotation, type) and issubclass(annotation, BaseModel):
+            values[name] = empty_model(annotation)
+        elif field.default is not None:
+            values[name] = field.default
+        elif field.default_factory is not None:
+            values[name] = field.default_factory()
+        else:
+            values[name] = None
+    return model_cls(**values)
+
+
+def model_json(prompt, parts, response_model, audit_event=None, call_context=None, max_output_tokens=12_000, use_model=True):
     calls = []
     context = call_context if call_context is not None else {}
     call_group_id = uuid.uuid4().hex
@@ -122,6 +154,33 @@ def model_json(prompt, parts, response_model, audit_event=None, call_context=Non
             audit_event(event_type, details, created)
         except Exception as error:
             print(f"WARNING: Could not record model-call audit event ({type(error).__name__})")
+
+    if not use_model:
+        # The operator disabled model inference for this run; return an empty
+        # but schema-valid result so the pipeline completes without an API call.
+        call_id = uuid.uuid4().hex
+        now = datetime.now(timezone.utc).isoformat()
+        lineage = {key: context[key] for key in (
+            "lineage_id", "attempt", "operation", "phase", "entry_id",
+            "entry_type", "page_numbers", "revision"
+        ) if context.get(key) is not None}
+        emit("model_call_skipped", {
+            **lineage,
+            "call_id": call_id,
+            "call_group_id": call_group_id,
+            "parent_call_group_id": parent_call_group_id,
+            "call_group_sequence": context["call_group_sequence"],
+            "request_attempt": 1,
+            "started_at": now,
+            "ended_at": now,
+            "model": os.environ.get("GEMINI_MODEL", "gemini-3.8-flash"),
+            "response_schema": response_model.__name__,
+            "reason": "use_model disabled by operator",
+        }, now)
+        return empty_model(response_model).model_dump(), calls
+
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"],
+                         http_options=types.HttpOptions(timeout=240_000))
 
     try:
         for attempt in range(2):
@@ -150,7 +209,7 @@ def model_json(prompt, parts, response_model, audit_event=None, call_context=Non
                     contents=[types.Content(role="user", parts=[types.Part.from_text(text=prompt), *parts])],
                     config=types.GenerateContentConfig(system_instruction=SYSTEM, temperature=0,
                         response_mime_type="application/json", response_json_schema=response_model.model_json_schema(),
-                        max_output_tokens=40_000))
+                        max_output_tokens=max_output_tokens))
                 usage = response.usage_metadata
                 calls.append({"input_tokens": usage.prompt_token_count if usage else None,
                               "output_tokens": usage.candidates_token_count if usage else None})
@@ -166,6 +225,7 @@ def model_json(prompt, parts, response_model, audit_event=None, call_context=Non
                     "ended_at": ended_at,
                     "duration_ms": round((time.monotonic() - started_clock) * 1000),
                     "error_type": type(error).__name__,
+                    **request_error_facts(error),
                     "will_retry": attempt == 0,
                 }, ended_at)
                 if attempt:
@@ -241,7 +301,7 @@ def registration_outside_entry(record, regions):
         for field in record['fields'])
 
 
-def extract_entry(entry, folio, directory, model_audit=None, model_context=None):
+def extract_entry(entry, folio, directory, model_audit=None, model_context=None, use_model=True):
     if entry.get("status"):
         return entry, []
     schema = capture_schema()
@@ -323,7 +383,7 @@ Do not transcribe cancellation/suppressed entries. Generic flags are not folio-g
     context.setdefault("entry_id", entry.get("id"))
     context.setdefault("entry_type", entry.get("entry_type"))
     context.setdefault("page_numbers", sorted({r["page"] for r in entry["regions"]}))
-    result, usage = model_json(prompt, parts, Extraction, model_audit, context)
+    result, usage = model_json(prompt, parts, Extraction, model_audit, context, use_model=use_model)
     returned_ids = {r["record_id"] for r in result["records"]}
     missing_parents = {r["parent_id"] for r in result["records"] if r["parent_id"] and r["parent_id"] not in returned_ids}
     invalid_fields = [r["table"] + "." + f["name"] for r in result["records"] for f in r["fields"]
@@ -335,7 +395,7 @@ Do not transcribe cancellation/suppressed entries. Generic flags are not folio-g
             + ". Return the entire extraction again using only the allowed tables/fields and including actual parent records. "
             "A parent_id can only name a record_id included in this response; root records have empty parent_id. "
             "Do not invent parents or use database IDs as local parent links. Prior output: " + json.dumps(result),
-            parts, Extraction, model_audit, context)
+            parts, Extraction, model_audit, context, use_model=use_model)
         usage.extend(retry_usage)
     orient_sources(result, folio["pages"])
     suspect = [r for r in result['records'] if r['table']=='FT_FOLIO_TEXT'
@@ -354,7 +414,7 @@ Do not transcribe cancellation/suppressed entries. Generic flags are not folio-g
             'registration fields. Use ORIGINAL full-page boxes, not crop-relative coordinates.\n'
             + json.dumps({'target':{k:entry[k] for k in ['entry_type','regions','label'] if k in entry},
                           'rules':registration_rules, 'prior_records':suspect}), parts, Extraction,
-            model_audit, context)
+            model_audit, context, use_model=use_model)
         expected = {r['record_id']:r for r in suspect}
         if len(review['records']) != len(expected) or {r['record_id'] for r in review['records']} != set(expected):
             raise ValueError('Registration review changed target record IDs')
@@ -428,7 +488,7 @@ Do not transcribe cancellation/suppressed entries. Generic flags are not folio-g
     return validate_entry(entry, folio["pages"]), usage
 
 
-def inventory_folio(pages, page_dir, source_filename, model_audit=None, model_context=None):
+def inventory_folio(pages, page_dir, source_filename, model_audit=None, model_context=None, use_model=True):
     prompt = f"""Inventory ALL {len(pages)} supplied pages of one source folio.
 Identify the legal folio number from document headers, NOT the source filename {source_filename}.
 For metadata_evidence provide each populated metadata field's short source quote and tight
@@ -494,7 +554,8 @@ never for legal body/margin entries. Metadata sources must locate actual header 
 Any SEE FOLIO CONTINUATION without matching supplied continuation must be noted as a gap.
 OCR/layout hints (may contain errors): {json.dumps([{'page':p['page'], 'layout':p['paddle'].get('layout',[]), 'tables':p['paddle'].get('tables',[]), 'text':' '.join(w['text'] for w in p['tesseract']['words'])} for p in pages])}
 """
-    result, usage = model_json(prompt, image_parts(page_dir), Inventory, model_audit, model_context)
+    result, usage = model_json(prompt, image_parts(page_dir), Inventory, model_audit, model_context,
+                               max_output_tokens=16_000, use_model=use_model)
     orient_boxes(result["metadata_sources"], pages, lambda region: list(result["metadata"].values()))
     for field, evidence in result["metadata_evidence"].items():
         orient_boxes(evidence, pages,
@@ -506,7 +567,7 @@ OCR/layout hints (may contain errors): {json.dumps([{'page':p['page'], 'layout':
 
 
 def process_folio(source, batch_id, directory, gpu_ocr, progress=lambda stage: None,
-                  model_audit=None, lineage_id=None, attempt=1):
+                  model_audit=None, lineage_id=None, attempt=1, use_model=True):
     started = time.monotonic()
     directory = Path(directory); directory.mkdir(parents=True, exist_ok=True)
     fingerprint = hashlib.sha256((source["hash"] + capture_schema()["hash"] + PIPELINE_VERSION
@@ -562,7 +623,8 @@ def process_folio(source, batch_id, directory, gpu_ocr, progress=lambda stage: N
         inventory, calls = inventory_folio(
             pages, page_dir, source["filename"], model_audit,
             {"lineage_id": lineage_id, "attempt": attempt, "operation": "folio_inventory",
-             "phase": "inventory", "page_numbers": [p["page"] for p in pages]})
+             "phase": "inventory", "page_numbers": [p["page"] for p in pages]},
+            use_model=use_model)
         usage.extend(calls)
         atomic_write(inventory_path, json.dumps(inventory).encode())
     folio = {"batch_id": batch_id, "source_id": source["id"], "source_filename": source["filename"],
@@ -607,14 +669,15 @@ def process_folio(source, batch_id, directory, gpu_ocr, progress=lambda stage: N
         progress(f"Working on entry {index}/{len(inventory['entries'])} ({ENTRY_WORKERS} in parallel)")
         try:
             if model_audit is None:
-                entry, calls = extract_entry(entry, folio, page_dir)
+                entry, calls = extract_entry(entry, folio, page_dir, use_model=use_model)
             else:
                 entry, calls = extract_entry(
                     entry, folio, page_dir, model_audit,
                     {"lineage_id": lineage_id, "attempt": attempt,
                      "operation": "entry_extraction", "phase": "entry_capture",
                      "entry_id": entry_id, "entry_type": entry.get("entry_type"),
-                     "page_numbers": sorted({r["page"] for r in entry["regions"]})})
+                     "page_numbers": sorted({r["page"] for r in entry["regions"]})},
+                    use_model=use_model)
         except Exception as error:
             import traceback
             traceback.print_exc()

@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 class BatchRequest(BaseModel):
     source_ids: list[str] = Field(min_length=1, max_length=500)
+    use_model: bool = True
 
 
 class ReviewRequest(BaseModel):
@@ -142,9 +143,10 @@ def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, re
 
     @app.post("/api/batches", status_code=202)
     async def start(body: BatchRequest, request: Request):
-        batch = await call("create_batch", source_ids=body.source_ids, actor=request.state.reviewer)
+        batch = await call("create_batch", source_ids=body.source_ids, use_model=body.use_model,
+                           actor=request.state.reviewer)
         try:
-            worker_id = await asyncio.to_thread(launch_batch, batch["id"], batch["attempt"])
+            worker_id = await asyncio.to_thread(launch_batch, batch["id"], batch["attempt"], body.use_model)
             return await call("update_batch", id=batch["id"], changes={"worker_id": worker_id})
         except Exception:
             await call("update_batch", id=batch["id"], changes={"status": "interrupted"})
@@ -158,7 +160,8 @@ def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, re
     async def resume(batch_id: str, request: Request):
         batch = await call("resume_batch", id=batch_id, actor=request.state.reviewer)
         try:
-            worker_id = await asyncio.to_thread(launch_batch, batch_id, batch["attempt"])
+            worker_id = await asyncio.to_thread(launch_batch, batch_id, batch["attempt"],
+                                                batch.get("use_model", True))
             return await call("update_batch", id=batch_id, changes={"worker_id": worker_id})
         except Exception:
             await call("update_batch", id=batch_id, changes={"status": "interrupted"})
@@ -197,10 +200,12 @@ def create_app(state_call, launch_batch, ingest_pdf, reextract, cancel_batch, re
         return value
 
     @app.post("/api/batches/{batch_id}/folios/{source_id}/entries/{entry_id}/reextract", status_code=202)
-    async def extract_again(batch_id: str, source_id: str, entry_id: str):
+    async def extract_again(batch_id: str, source_id: str, entry_id: str,
+                            body: dict = None):
+        use_model = True if body is None else body.get("use_model", True)
         value = await call("folio", batch_id=batch_id, source_id=source_id)
         if not any(e["id"] == entry_id for e in value["entries"]): raise HTTPException(404, "Entry not found")
-        task = await asyncio.to_thread(reextract, batch_id, source_id, entry_id, value["revision"])
+        task = await asyncio.to_thread(reextract, batch_id, source_id, entry_id, value["revision"], use_model)
         return {"task_id": task, "message": "Extracting the selected source region; refresh to see the proposed attributes."}
 
     @app.get("/api/batches/{batch_id}/folios/{source_id}/audit")

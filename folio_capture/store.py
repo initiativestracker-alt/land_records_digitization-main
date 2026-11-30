@@ -185,7 +185,8 @@ class Store:
             batch = {"id": uuid.uuid4().hex, "created": now(), "updated": now(), "status": "queued",
                      "source_ids": ids, "sources": sources, "completed": [], "errors": {}, "progress": {},
                      "schema_hash": capture_schema()["hash"], "downloads_ready": False,
-                     "automatic_acceptance": False, "target_accuracy": .995, "attempt": 1}
+                     "automatic_acceptance": False, "target_accuracy": .995, "attempt": 1,
+                     "use_model": args.get("use_model", True)}
             db.execute("INSERT INTO batches VALUES (?,?)", (batch["id"], json.dumps(batch)))
             for source_id in ids:
                 record_history_event(db, source_id, "batch_queued", batch_id=batch["id"],
