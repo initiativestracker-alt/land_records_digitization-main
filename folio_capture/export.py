@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+import os
 import re
 from copy import deepcopy
 from pathlib import Path
@@ -163,7 +164,8 @@ def entry_regions_csv_bytes(folios):
 def atomic_write(path, content):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
+    # Unique temp name: a shared model cache lets two runs of the same document write the same file.
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     temporary.write_bytes(content)
     temporary.replace(path)
 

@@ -119,7 +119,9 @@ def extract_folio(source_id, batch_id, attempt):
     def progress(stage):
         state.call.remote("update_batch", id=batch_id, attempt=attempt, source_id=source_id, stage=stage)
     try:
-        folio = process_folio(source, batch_id, directory, DocumentOCR().run.remote, progress)
+        # Shared, fingerprint-keyed cache so repeat runs of the same document reuse identical boxes.
+        folio = process_folio(source, batch_id, directory, DocumentOCR().run.remote, progress,
+                              cache_root="/artifacts/model-cache")
         artifacts.commit()
         state.call.remote("put_folio", folio=folio, attempt=attempt)
         progress("CSV ready")

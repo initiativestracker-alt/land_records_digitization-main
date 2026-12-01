@@ -20,6 +20,8 @@ Configuration (environment, or a .env file beside this script):
     QA_DELIVERY_ROOT              QA pickup folder for "Push to QA"; default
                                   ../lpsdemointelligentqa/sample_delivery
     SCHEMA_PATH                   optional; defaults to the single *.xlsx in this folder
+    FOLIO_SHARE_CACHE             optional, default 1; reuse model boxes across batches for
+                                  the same document. Set 0 to cache per batch instead.
 
 External programs that must be on PATH:
     tesseract                     all extraction
@@ -54,6 +56,8 @@ STATE_PATH = Path(os.getenv("FOLIO_STATE", ROOT / "runtime" / "state" / "review.
 ARTIFACTS = Path(os.getenv("FOLIO_ARTIFACTS", ROOT / "runtime" / "artifacts"))
 SOURCES = ARTIFACTS / "sources"
 RESULTS = ARTIFACTS / "results"
+# Shared, fingerprint-keyed model cache so repeat runs of the same document reuse identical boxes.
+MODEL_CACHE = ARTIFACTS / "model-cache"
 
 from folio_capture.api import create_app
 from folio_capture.engine import extract_entry, process_folio
@@ -179,7 +183,8 @@ def extract_folio(source_id, batch_id, attempt, use_model=True):
         folio = process_folio(source, batch_id, str(directory), gpu_ocr,
                               progress_reporter(batch_id, attempt, source_id),
                               model_audit=model_audit_reporter(batch_id, source_id),
-                              lineage_id=lineage_id, attempt=attempt, use_model=use_model)
+                              lineage_id=lineage_id, attempt=attempt, use_model=use_model,
+                              cache_root=MODEL_CACHE)
         store.call("put_folio", folio=folio, attempt=attempt, lineage_id=lineage_id)
         return {"source_id": source_id, "ok": True}
     except Exception as error:

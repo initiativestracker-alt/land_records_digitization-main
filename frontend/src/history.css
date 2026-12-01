@@ -247,6 +247,102 @@
   font-weight: 500;
 }
 
+.history-runs {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 8px 18px 20px 0;
+}
+
+.history-run {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #fff;
+  overflow: hidden;
+}
+
+.history-run[open] {
+  border-color: #cfdcd3;
+  box-shadow: 0 3px 12px #203f380d;
+}
+
+.history-run-head {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto auto;
+  gap: 8px 12px;
+  align-items: center;
+  padding: 12px 15px;
+  cursor: pointer;
+  list-style: none;
+  background: linear-gradient(145deg, #f7faf7, #fff 78%);
+  transition: background 140ms ease;
+}
+
+.history-run-head::-webkit-details-marker {
+  display: none;
+}
+
+.history-run-head:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: -2px;
+}
+
+.history-run[open] > .history-run-head {
+  border-bottom: 1px solid var(--line);
+}
+
+.history-run-index {
+  display: inline-grid;
+  min-width: 44px;
+  padding: 3px 8px;
+  place-items: center;
+  border-radius: 999px;
+  background: #eef6f1;
+  color: #2f6b52;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.history-run-title {
+  overflow: hidden;
+  color: #293e3e;
+  font-size: 12px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-run-count {
+  color: #75877e;
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.history-run-head time {
+  color: #82928a;
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.history-run-latest {
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--teal);
+  color: #fff;
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.history-run .history-timeline {
+  padding: 6px 16px 18px 8px;
+}
+
 .history-timeline {
   position: relative;
   padding: 7px 24px 24px 0;
@@ -527,6 +623,10 @@
   .history-timeline {
     padding-right: 14px;
   }
+
+  .history-run .history-timeline {
+    padding-right: 12px;
+  }
 }
 
 @media (max-width: 680px) {
@@ -552,6 +652,14 @@
 
   .history-timeline {
     padding: 4px 11px 18px 0;
+  }
+
+  .history-run .history-timeline {
+    padding: 4px 9px 16px 5px;
+  }
+
+  .history-run-head {
+    grid-template-columns: auto minmax(0, 1fr);
   }
 
   .history-event {

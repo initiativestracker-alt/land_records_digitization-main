@@ -39,6 +39,8 @@ function HistoryPage({sources,selectedId,onSelect,query,onQuery,data,loading,onR
   const filtered=sources.filter(source=>`${source.filename} ${source.folio_name||''} ${source.id}`.toLowerCase().includes(query.toLowerCase()))
   const date=(value:string)=>value?uploadTime.format(new Date(value)):'Time unavailable'
   const value=(item:unknown)=>item==null?'—':typeof item==='string'?item:JSON.stringify(item)
+  // Both Gemini (extraction) and the Modal DocumentOCR service emit model_call_* events; name which one ran.
+  const modelName=(details:Record<string,any>)=>{const name=String(details?.model||'');return name?name.startsWith('modal')?'Modal DocumentOCR':'Gemini':details?.phase||details?.operation||'processing'}
   const title=(event:HistoryEvent)=>{
     const details=event.details||{}
     if(event.type==='source_uploaded')return 'Source uploaded'
@@ -49,16 +51,28 @@ function HistoryPage({sources,selectedId,onSelect,query,onQuery,data,loading,onR
     if(event.type==='folio_extraction_started')return `Extraction started · attempt ${details.attempt||''}`
     if(event.type==='folio_extraction_completed')return `Extraction saved · ${details.entry_count??0} entries`
     if(event.type==='folio_extraction_failed')return `Extraction failed · ${details.error_type||'worker error'}`
-    if(event.type==='model_call_started')return `Model request started · ${details.phase||details.operation||'processing'}`
-    if(event.type==='model_call_completed')return `Model request completed · ${details.duration_ms??0} ms`
-    if(event.type==='model_call_failed')return `Model request failed · ${details.error_type||'request error'}${details.error_status?` · ${details.error_status}`:''}${details.error_code?` · ${details.error_code}`:''}`
-    if(event.type==='model_call_skipped')return `Model request skipped · ${details.phase||details.operation||'processing'}${details.reason?` · ${details.reason}`:''}`
+    if(event.type==='model_call_started')return `Model request started · ${modelName(details)} · ${details.phase||details.operation||'processing'}`
+    if(event.type==='model_call_completed')return `Model request completed · ${modelName(details)} · ${details.duration_ms??0} ms`
+    if(event.type==='model_call_failed')return `Model request failed · ${modelName(details)} · ${details.error_type||'request error'}${details.error_status?` · ${details.error_status}`:''}${details.error_code?` · ${details.error_code}`:''}`
+    if(event.type==='model_call_skipped')return `Model request skipped · ${modelName(details)} · ${details.phase||details.operation||'processing'}${details.reason?` · ${details.reason}`:''}`
     if(event.type==='entry_reextract_started')return 'Entry re-extraction started'
     if(event.type==='entry_reextract_completed')return details.extraction_error?`Entry re-extraction failed · ${details.extraction_error}`:'Entry re-extraction completed'
     if(event.type==='entry_reextract_abandoned')return 'Entry re-extraction stopped · revision changed'
     if(event.type==='batch_deleted')return 'Batch deleted'
     if(event.type==='review_action')return details.summary||'Review change saved'
     return event.type.replaceAll('_',' ')
+  }
+  // One source can be extracted more than once; group its events by run (batch) so the newest run
+  // is read first while each run keeps its own chronological log.
+  const runs=(events:HistoryEvent[])=>{
+    const map=new Map<string,{key:string,batchId:string|null,events:HistoryEvent[]}>()
+    for(const event of events){
+      const key=event.batch_id||'document'
+      const group=map.get(key)||{key,batchId:event.batch_id||null,events:[]}
+      group.events.push(event);map.set(key,group)
+    }
+    const stamp=(group:{events:HistoryEvent[]})=>Math.max(...group.events.map(event=>Date.parse(event.time)||0))
+    return [...map.values()].sort((a,b)=>stamp(a)-stamp(b)).map((group,index)=>({...group,run:index+1})).reverse()
   }
   return <div className="workspace history-page">
     <div className="page-heading"><div><div className="eyebrow">SOURCE TRACEABILITY</div><h1>Document history</h1><p>Follow each PDF or image folio from upload through extraction, retries, and review changes.</p></div><span className="outline-tag">Append-only events</span></div>
@@ -71,7 +85,9 @@ function HistoryPage({sources,selectedId,onSelect,query,onQuery,data,loading,onR
       <section className="history-detail">
         {!selectedId?<div className="history-empty"><span className="history-empty-mark">01</span><h2>Select a source document</h2><p>Its upload record and processing history will appear here.</p></div>:loading&&data?.source.id!==selectedId?<div className="history-empty"><span className="history-spinner"/><p>Loading source history…</p></div>:!data||data.source.id!==selectedId?<div className="history-empty"><h2>History unavailable</h2><p>Could not load this document’s events.</p><button className="button secondary" onClick={onRetry}>Try again</button></div>:<>
           <div className="history-detail-head"><div><div className="eyebrow">{data.source.kind==='image_folio'?'IMAGE FOLIO':'PDF SOURCE'} · {data.source.page_count} PAGES</div><h2>{data.source.folio_name||data.source.filename}</h2><p>{data.source.filename}<span className="history-source-id">{data.source.id}</span></p></div><span className="history-count">{data.events.length}<small>events</small></span></div>
-          {data.events.length?<div className="history-timeline">{data.events.map(event=><article className={`history-event history-${event.type}`} key={event.id}>
+          {data.events.length?<div className="history-runs">{runs(data.events).map((group,index)=><details className="history-run" key={group.key} open={index===0}>
+            <summary className="history-run-head"><span className="history-run-index">{group.batchId?`Run ${group.run}`:'Document'}</span><span className="history-run-title">{group.batchId?`Batch ${group.batchId.slice(0,8).toUpperCase()}`:'Upload and document record'}</span><span className="history-run-count">{group.events.length} {group.events.length===1?'event':'events'}</span><time dateTime={group.events[group.events.length-1].time}>{date(group.events[group.events.length-1].time)}</time>{index===0&&<span className="history-run-latest">Latest</span>}</summary>
+            <div className="history-timeline">{group.events.map(event=><article className={`history-event history-${event.type}`} key={event.id}>
             <div className="history-event-rail"><span/></div><div className="history-event-body">
               <div className="history-event-meta"><span className="history-event-type">{event.type.replaceAll('_',' ')}</span><time dateTime={event.time}>{date(event.time)}</time></div>
               <h3>{title(event)}</h3>
@@ -81,7 +97,7 @@ function HistoryPage({sources,selectedId,onSelect,query,onQuery,data,loading,onR
               {event.details?.note&&<p className="history-note">“{event.details.note}”</p>}
               {event.details?.legacy&&<p className="history-legacy">Recovered from existing source records; detailed stage tracking was not yet enabled.</p>}
             </div>
-          </article>)}</div>:<div className="history-empty"><h2>No process events yet</h2><p>The source is uploaded, but it has not been added to an extraction batch.</p></div>}
+          </article>)}</div></details>)}</div>:<div className="history-empty"><h2>No process events yet</h2><p>The source is uploaded, but it has not been added to an extraction batch.</p></div>}
         </>}
       </section>
     </div>

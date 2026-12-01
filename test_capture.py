@@ -216,8 +216,10 @@ def main():
         def extract(e,f,d):
             e['attributes']={'FT_FOLIO_TEXT':[{'REG_ON_FIRST_REG':'N'}]}
             return e,[]
+        def extract_batch(entries,f,d):
+            return [(extract(e,f,d)[0],[]) for e in entries]
         def render(pdf,destination): cv2.imwrite(str(destination),np.full((200,200,3),255,np.uint8))
-        with patch('folio_capture.engine.render_page',side_effect=render), patch('folio_capture.engine.tesseract_page',return_value={'words':[],'blank':False}), patch('folio_capture.engine.model_json',return_value=(inventory,[])), patch('folio_capture.engine.extract_entry',side_effect=extract), patch('folio_capture.engine.entry_signals',return_value={'deletion_strokes':[{'page':1,'colour':'dark'}]}):
+        with patch('folio_capture.engine.render_page',side_effect=render), patch('folio_capture.engine.tesseract_page',return_value={'words':[],'blank':False}), patch('folio_capture.engine.model_json',return_value=(inventory,[])), patch('folio_capture.engine.extract_entry',side_effect=extract), patch('folio_capture.engine.extract_batch',side_effect=extract_batch), patch('folio_capture.engine.entry_signals',return_value={'deletion_strokes':[{'page':1,'colour':'dark'}]}):
             first=process_folio(source,'test',Path(root)/'attempt-1',lambda images:[{'words':[]}])
         assert all(e['status']=='' and e['attributes'] for e in first['entries']), 'An underline must not suppress the whole entry'
         assert all('CHECK_CANCELLATION_SCOPE' in e['reasons'] for e in first['entries'])
