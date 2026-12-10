@@ -36,8 +36,8 @@ Folder inputs and the supplied POC Samples are ignored by Git at their existing 
 ## Manual capture output
 
 The batch download now offers a six-sheet Excel workbook matching the supplied manual
-capture layout: Page No and Entry No across the top, then #, TABLE_NAME and FIELD_NAME
-down the left, with one entry/parcel per column. FIELD_NAME cells use the corresponding
+capture layout: Page No and Entry No across the top, then #, TABLE_NAME and Field Names Per LPS
+down the left, with one entry/parcel per column. Field Names Per LPS cells use the corresponding
 `Field Names Per LPS` labels from `23548 Output.xlsx`, matched by sheet, table and field
 code; internal schema codes still drive value extraction. The API is
 `GET /api/batches/{id}/download?version=current&format=manual`.

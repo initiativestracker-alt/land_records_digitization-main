@@ -280,9 +280,7 @@ def entry_rules(entry):
     schema = capture_schema()
     groups = schema["groups"].get(entry["entry_type"], ["FT_FOLIO_TEXT", "FT_MARGINAL_NOTE_DOC"])
     rules = schema["type_rules"].get(entry["entry_type"], {table: schema["tables"][table] for table in groups})
-    # The manual layout omits the full transcript; retain short field evidence instead.
-    return groups, {table:{name:definition for name,definition in fields.items() if name != 'FOLIO_TEXT_2'}
-                    for table,fields in rules.items()}
+    return groups, {table: fields for table, fields in rules.items()}
 
 
 def entry_capture_prompt(entry, folio, rules):

@@ -366,7 +366,7 @@ def manual_sheets(folios):
             ]
             for number, table, field in fields
         ]
-        labels.extend([["#", "TABLE_NAME", "FIELD_NAME"], *lps_fields])
+        labels.extend([["#", "TABLE_NAME", "Field Names Per LPS"], *lps_fields])
         result[sheet] = [row + [column[i] for column in columns[sheet]] for i, row in enumerate(labels)]
     return result
 
