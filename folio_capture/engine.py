@@ -330,7 +330,9 @@ links to their actual parent records. Field names must exactly match their table
 Capture all applicable fields, use null with absent/inapplicable/unreadable basis when appropriate.
 For defaults cite the workbook cell in rule; apply a default only if the relevant entry is legible.
 For observations provide short supporting phrases and tight full-page source boxes. Distinguish margin from body.
-Capture the structured fields only, not full-paragraph boilerplate transcripts.
+Capture all structured fields and populate FOLIO_TEXT_2
+with the complete verbatim transcription of the associated
+legal entry. Do not duplicate this transcription in other fields.
 For derived values provide source quotes plus the workbook rule authorizing derivation.
 OUTPUT PROFILE: manual capture, not a database migration. This profile overrides database-ID
 lookup instructions: FOLIO_ID contains the visible folio reference; FOLIO_ENTRY_ID contains the
