@@ -483,6 +483,12 @@ def finalize_entry(entry, folio, result, rules, groups, base_prompt, follow_up, 
             'value':'Y', 'basis':'derived', 'sources':[],
             'rule':'Inventory identifies a shared source entry', 'profile_generated':True}
     generic["FOLIO_TEXT_CONTINUED_OVERPAGE"] = "Y" if len({r["page"] for r in entry["regions"]}) > 1 else generic.get("FOLIO_TEXT_CONTINUED_OVERPAGE", "")
+    if not generic.get("FOLIO_TEXT_2"):
+        ocr_text = " ".join(
+            " ".join(str(word.get("text", "")) for word in page.get("tesseract", {}).get("words", []))
+            for page in folio.get("pages", [])
+        )
+        generic["FOLIO_TEXT_2"] = " ".join(ocr_text.split())
     entry.update(attributes=attrs, field_evidence=evidence, relationships=relationships,
                  extraction_notes=result["notes"])
     entry.pop("extraction_error", None)
