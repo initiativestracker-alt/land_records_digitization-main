@@ -489,6 +489,7 @@ def finalize_entry(entry, folio, result, rules, groups, base_prompt, follow_up, 
         ocr_text = " ".join(
             " ".join(str(word.get("text", "")) for word in page.get("tesseract", {}).get("words", []))
             for page in folio.get("pages", [])
+            if page.get("page") in {r.get("page") for r in entry.get("regions", [])}
         )
         generic["FOLIO_TEXT_2"] = " ".join(ocr_text.split())
     entry.update(attributes=attrs, field_evidence=evidence, relationships=relationships,
