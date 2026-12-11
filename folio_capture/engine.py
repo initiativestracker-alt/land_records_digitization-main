@@ -24,7 +24,7 @@ from .schema import capture_schema, default_value, is_lookup, TYPES
 from .vision import entry_signals, inside, orient_box, rectangle, render_page, tesseract_page, uncovered
 from .sources import source_pages, prepare_page, entry_image_names
 
-PIPELINE_VERSION = "folio-v4-box-orientation"
+PIPELINE_VERSION = "folio-v5-crop-only-folio-text-2"
 ENTRY_WORKERS = 12
 # Entries captured per model request. Set ENTRY_BATCH_SIZE=1 to restore one request per entry.
 ENTRY_BATCH_SIZE = max(1, int(os.getenv("ENTRY_BATCH_SIZE", "5")))
@@ -106,6 +106,10 @@ class EntryExtraction(BaseModel):
 
 class BatchExtraction(BaseModel):
     entries: list[EntryExtraction]
+
+
+class EntryTranscription(BaseModel):
+    text: str = Field(description="Complete verbatim transcription of text visible inside the supplied entry crop images only")
 
 
 SYSTEM = """You capture Northern Ireland Land Registry scans under a supplied schema.
@@ -245,6 +249,59 @@ def image_parts(directory, regions=None, label=""):
     return parts
 
 
+def transcribe_entry_text(entry, directory, model_audit=None, model_context=None):
+    """Transcribe only the supplied entry crops; never send full-page context to this call."""
+    regions = sorted(entry.get("regions", []), key=lambda region: (region["page"], region["box"][1], region["box"][0]))
+    if not regions:
+        raise ValueError("Cannot transcribe FOLIO_TEXT_2 without entry regions")
+
+    # Deliberately pass only the entry regions. Do not use context_parts or
+    # batch_image_parts here because those helpers also include full-page images.
+    parts = image_parts(directory, regions, label="FOLIO_TEXT_2 TARGET ENTRY: ")
+    prompt = (
+        "Transcribe the complete readable text visible INSIDE the supplied crop images only.\n"
+        "The crop boundaries are authoritative. Do not include any heading, register title, "
+        "stamp, label, margin text, neighbouring paragraph, or other text outside those boundaries.\n"
+        "Preserve the original wording, spelling, names, dates, figures, punctuation and reading order. "
+        "Do not summarize, interpret, modernize or correct the source.\n"
+        "If a crop contains a table, preserve its rows and delimit columns with |.\n"
+        "The images are ordered by source page and reading position. Concatenate the text from all "
+        "supplied crops because they belong to this one logical legal entry.\n"
+        "Return only the transcription in the JSON text field. If no text is legible, return an empty string."
+    )
+    context = dict(model_context or {})
+    context["phase"] = "entry_text_transcription"
+    context["page_numbers"] = sorted({region["page"] for region in regions})
+    result, usage = model_json(prompt, parts, EntryTranscription, model_audit, context)
+    return " ".join(result["text"].split()), usage, regions
+
+
+def apply_entry_transcription(entry, transcription, regions):
+    """Store the dedicated crop-only transcription on this entry's generic folio-text row."""
+    attrs = entry.setdefault("attributes", {})
+    generic_rows = attrs.setdefault("FT_FOLIO_TEXT", [])
+    if not generic_rows:
+        generic_rows.append({})
+    generic = generic_rows[0]
+    generic["FOLIO_TEXT_2"] = transcription
+    entry.setdefault("field_evidence", {})["FT_FOLIO_TEXT[0].FOLIO_TEXT_2"] = {
+        "value": transcription,
+        "basis": "observed" if transcription else "unreadable",
+        "sources": [
+            {"page": region["page"], "box": region["box"], "quote": transcription[:500]}
+            for region in regions
+        ],
+        "rule": "Dedicated Gemini transcription using only the selected entry crop(s).",
+        "rule_source": "SYSTEM: universal entry-region transcription rule",
+    }
+    if not transcription:
+        entry.setdefault("reasons", []).append("FOLIO_TEXT_2_TRANSCRIPTION_REQUIRED")
+    else:
+        entry["reasons"] = [reason for reason in entry.get("reasons", [])
+                             if reason != "FOLIO_TEXT_2_TRANSCRIPTION_REQUIRED"]
+    return entry
+
+
 def orient_boxes(regions, pages, texts=lambda region: ()):
     """Undo a model's X/Y-transposed box on each region where OCR positions confirm it."""
     for region in regions:
@@ -330,9 +387,9 @@ links to their actual parent records. Field names must exactly match their table
 Capture all applicable fields, use null with absent/inapplicable/unreadable basis when appropriate.
 For defaults cite the workbook cell in rule; apply a default only if the relevant entry is legible.
 For observations provide short supporting phrases and tight full-page source boxes. Distinguish margin from body.
-Capture all structured fields and populate FOLIO_TEXT_2
-with the complete verbatim transcription of the associated
-legal entry. Do not duplicate this transcription in other fields.
+Capture the structured fields only, not full-paragraph boilerplate transcripts.
+Do NOT populate FOLIO_TEXT_2 in this structured extraction call; it is populated separately
+by a Gemini transcription call that receives only the selected entry crop images.
 For derived values provide source quotes plus the workbook rule authorizing derivation.
 OUTPUT PROFILE: manual capture, not a database migration. This profile overrides database-ID
 lookup instructions: FOLIO_ID contains the visible folio reference; FOLIO_ENTRY_ID contains the
@@ -485,13 +542,7 @@ def finalize_entry(entry, folio, result, rules, groups, base_prompt, follow_up, 
             'value':'Y', 'basis':'derived', 'sources':[],
             'rule':'Inventory identifies a shared source entry', 'profile_generated':True}
     generic["FOLIO_TEXT_CONTINUED_OVERPAGE"] = "Y" if len({r["page"] for r in entry["regions"]}) > 1 else generic.get("FOLIO_TEXT_CONTINUED_OVERPAGE", "")
-    if not generic.get("FOLIO_TEXT_2"):
-        ocr_text = " ".join(
-            " ".join(str(word.get("text", "")) for word in page.get("tesseract", {}).get("words", []))
-            for page in folio.get("pages", [])
-            if page.get("page") in {r.get("page") for r in entry.get("regions", [])}
-        )
-        generic["FOLIO_TEXT_2"] = " ".join(ocr_text.split())
+    # FOLIO_TEXT_2 is populated by the dedicated crop-only transcription pass.
     entry.update(attributes=attrs, field_evidence=evidence, relationships=relationships,
                  extraction_notes=result["notes"])
     entry.pop("extraction_error", None)
@@ -519,7 +570,12 @@ def extract_entry(entry, folio, directory, model_audit=None, model_context=None)
         entry, folio, result, rules, groups, prompt,
         lambda text: model_json(text, parts, Extraction, model_audit, context), context)
     usage.extend(extra)
-    return captured, usage
+    transcription, transcription_usage, transcription_regions = transcribe_entry_text(
+        captured, directory, model_audit,
+        {**context, "phase": "entry_text_transcription"})
+    usage.extend(transcription_usage)
+    apply_entry_transcription(captured, transcription, transcription_regions)
+    return validate_entry(captured, folio["pages"]), usage
 
 
 def batch_entries(result):
@@ -583,7 +639,12 @@ def extract_batch(entries, folio, directory, model_audit=None, model_context=Non
             lambda text, entry=entry, entry_context=entry_context: model_json(
                 text, context_parts(directory, entry["regions"]), Extraction, model_audit, entry_context),
             entry_context)
-        outputs[plan["index"] - 1] = (captured, retry_usage)
+        transcription, transcription_usage, transcription_regions = transcribe_entry_text(
+            captured, directory, model_audit,
+            {**entry_context, "phase": "entry_text_transcription"})
+        apply_entry_transcription(captured, transcription, transcription_regions)
+        captured = validate_entry(captured, folio["pages"])
+        outputs[plan["index"] - 1] = (captured, [*retry_usage, *transcription_usage])
     first = plans[0]["index"] - 1
     captured, retry_usage = outputs[first]
     outputs[first] = (captured, [*usage, *retry_usage])

@@ -67,6 +67,29 @@ def capture_schema():
             if table not in groups[entry_type]:
                 groups[entry_type].append(table)
     book.close()
+
+    # FOLIO_TEXT_2 is a universal entry-level transcription field. Keep it available
+    # for every supported entry type even when an older workbook lists it selectively.
+    transcription_rule = (
+        "Dedicated crop-only transcription: complete verbatim text inside the target "
+        "entry region(s) only; exclude headings, stamps and text outside the boxes. "
+        "For tables delimit columns with |. Join continuation regions in reading order."
+    )
+    tables.setdefault("FT_FOLIO_TEXT", {})["FOLIO_TEXT_2"] = {
+        "rule": transcription_rule,
+        "source": "SYSTEM: universal entry-region transcription rule",
+    }
+    for entry_type in TYPES:
+        groups.setdefault(entry_type, [])
+        if "FT_FOLIO_TEXT" not in groups[entry_type]:
+            groups[entry_type].append("FT_FOLIO_TEXT")
+        type_rules.setdefault(entry_type, {}).setdefault("FT_FOLIO_TEXT", {})[
+            "FOLIO_TEXT_2"
+        ] = {
+            "rule": transcription_rule,
+            "source": "SYSTEM: universal entry-region transcription rule",
+        }
+
     return {"hash": hashlib.sha256(path.read_bytes()).hexdigest(), "tables": tables,
             "groups": groups, "type_rules": type_rules, "types": list(TYPES), "warnings": sorted(set(warnings))}
 
